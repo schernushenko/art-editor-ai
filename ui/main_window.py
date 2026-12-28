@@ -1,11 +1,12 @@
 """Главное окно Kodik Image Studio."""
 
+import sqlite3
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 
-from PySide6.QtCore import QSize, Qt, QTimer, QUrl
+from PySide6.QtCore import QPoint, QSize, Qt, QTimer, QUrl
 from PySide6.QtGui import (
     QDesktopServices,
     QDragEnterEvent,
@@ -17,8 +18,10 @@ from PySide6.QtGui import (
     QGuiApplication,
 )
 from PySide6.QtWidgets import (
+    QApplication,
     QCheckBox,
     QComboBox,
+    QDialog,
     QFileDialog,
     QFormLayout,
     QHBoxLayout,
@@ -27,22 +30,25 @@ from PySide6.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QMainWindow,
+    QMenu,
     QMessageBox,
     QPlainTextEdit,
     QProgressBar,
     QPushButton,
     QSplitter,
+    QStyle,
+    QTreeWidget,
+    QTreeWidgetItem,
     QVBoxLayout,
     QWidget,
 )
-from PySide6.QtGui import QDesktopServices, QGuiApplication
 
 from core.api_client import KodikClient
 from core.models import (
     GenerationConfig,
-    GenerationHistoryItem,
     ReferenceImage,
 )
+from core.history_repo import HistoryRepository
 from core.storage import AppStorage
 from utils.images import create_thumbnail, file_to_data_uri
 from workers.generation_worker import GenerationWorker
@@ -115,6 +121,12 @@ class PreviewLabel(QLabel):
             return
         self._scale_image()
 
+    def clear(self, text: str) -> None:
+        """Очистить предпросмотр и показать заданную заглушку."""
+        self.source_pixmap = QPixmap()
+        self.setPixmap(QPixmap())
+        self.setText(text)
+
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
         self._scale_image()
@@ -139,7 +151,11 @@ class MainWindow(QMainWindow):
         self.resize(1180, 800)
         self.storage = AppStorage()
         self.references: list[ReferenceImage] = []
-        self.history_items: list[GenerationHistoryItem] = []
+        self.history: HistoryRepository | None = None
+        self.active_draft_id: int | None = None
+        self.selected_generation_id: int | None = None
+        self._generation_node_id: int | None = None
+        self._generation_parent_id: int | None = None
         self.current_image_path: Path | None = None
         self.worker: GenerationWorker | None = None
         self._generation_timed_out = False
@@ -148,8 +164,16 @@ class MainWindow(QMainWindow):
         self.active_parameters: tuple[str, str, str, str] | None = None
 
         self._build_ui()
+        try:
+            self.history = HistoryRepository(self.storage, self._log)
+        except (sqlite3.Error, OSError, ValueError) as exc:
+            self._log(f"Не удалось открыть историю генераций: {exc}")
+            QMessageBox.critical(
+                self, "Ошибка истории", f"Не удалось открыть базу истории: {exc}"
+            )
         self._load_settings()
-        self._refresh_history()
+        if self.history is not None:
+            self._refresh_tree()
 
     def _build_ui(self) -> None:
         """Создать все элементы интерфейса и связать их с обработчиками."""
@@ -242,15 +266,32 @@ class MainWindow(QMainWindow):
         self.save_as_button.clicked.connect(self._save_current_image_as)
         self.copy_button = QPushButton("Копировать в буфер")
         self.copy_button.clicked.connect(self._copy_current_image)
-        for button in (self.open_button, self.save_as_button, self.copy_button):
+        self.add_result_reference_button = QPushButton(
+            "Добавить результат в референсы"
+        )
+        self.add_result_reference_button.clicked.connect(
+            self._add_selected_result_as_reference
+        )
+        for button in (
+            self.open_button,
+            self.save_as_button,
+            self.copy_button,
+            self.add_result_reference_button,
+        ):
             button.setEnabled(False)
             action_row.addWidget(button)
         right_layout.addLayout(action_row)
 
-        right_layout.addWidget(QLabel("История (последние 20):"))
-        self.history_list = QListWidget()
-        self.history_list.itemClicked.connect(self._show_history_item)
-        right_layout.addWidget(self.history_list, 2)
+        right_layout.addWidget(QLabel("Дерево генераций"))
+        self.history_tree = QTreeWidget()
+        self.history_tree.setHeaderHidden(True)
+        self.history_tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.history_tree.customContextMenuRequested.connect(
+            self._show_history_context_menu
+        )
+        self.history_tree.itemExpanded.connect(self._load_tree_children)
+        self.history_tree.currentItemChanged.connect(self._on_tree_selection_changed)
+        right_layout.addWidget(self.history_tree, 2)
 
         splitter.addWidget(left_panel)
         splitter.addWidget(right_panel)
@@ -346,6 +387,8 @@ class MainWindow(QMainWindow):
         limit = MODEL_LIMITS[self.model_combo.currentData()]
         accepted = 0
         last_accepted_dir = ""
+        if self.active_draft_id is not None and self.history is None:
+            return
         for path in paths:
             if len(self.references) >= limit:
                 QMessageBox.warning(
@@ -368,15 +411,29 @@ class MainWindow(QMainWindow):
                 )
                 continue
             reference = ReferenceImage(image_path, data_uri)
-            self.references.append(reference)
-            item = QListWidgetItem(
-                f"{image_path.name}\n{len(raw_data) / 1024:.1f} KB"
-            )
-            item.setIcon(QIcon(thumbnail))
-            item.setData(Qt.ItemDataRole.UserRole, len(self.references) - 1)
-            self.reference_list.addItem(item)
+            if self.active_draft_id is not None and self.history is not None:
+                try:
+                    self.history.add_reference(
+                        self.active_draft_id, raw_data, image_path.name
+                    )
+                except (sqlite3.Error, OSError, ValueError) as exc:
+                    self._log(f"Не удалось сохранить референс: {exc}")
+                    QMessageBox.critical(
+                        self, "Ошибка референса", f"Не удалось сохранить файл: {exc}"
+                    )
+                    continue
+            else:
+                self.references.append(reference)
+                item = QListWidgetItem(
+                    f"{image_path.name}\n{len(raw_data) / 1024:.1f} KB"
+                )
+                item.setIcon(QIcon(thumbnail))
+                item.setData(Qt.ItemDataRole.UserRole, len(self.references) - 1)
+                self.reference_list.addItem(item)
             accepted += 1
             last_accepted_dir = str(image_path.parent)
+        if self.active_draft_id is not None and accepted:
+            self._load_draft_references(self.active_draft_id)
         if accepted:
             self.storage.set_setting(
                 "last_reference_dir", last_accepted_dir
@@ -392,12 +449,32 @@ class MainWindow(QMainWindow):
         for item in selected:
             index = int(item.data(Qt.ItemDataRole.UserRole))
             if 0 <= index < len(self.references):
+                reference = self.references[index]
+                if (
+                    reference.reference_id is not None
+                    and self.history is not None
+                ):
+                    try:
+                        self.history.remove_reference(reference.reference_id)
+                    except (sqlite3.Error, OSError) as exc:
+                        self._log(f"Не удалось удалить референс: {exc}")
+                        QMessageBox.critical(
+                            self, "Ошибка референса", str(exc)
+                        )
+                        continue
                 del self.references[index]
             self.reference_list.takeItem(self.reference_list.row(item))
         self._reindex_reference_items()
         self._update_reference_count()
 
     def _clear_references(self) -> None:
+        if self.active_draft_id is not None and self.history is not None:
+            try:
+                self.history.clear_references(self.active_draft_id)
+            except (sqlite3.Error, OSError) as exc:
+                self._log(f"Не удалось очистить референсы черновика: {exc}")
+                QMessageBox.critical(self, "Ошибка референсов", str(exc))
+                return
         self.references.clear()
         self.reference_list.clear()
         self._update_reference_count()
@@ -418,6 +495,11 @@ class MainWindow(QMainWindow):
         if self._generation_timed_out or (
             self.worker is not None and self.worker.isRunning()
         ):
+            return
+        if self.history is None:
+            QMessageBox.critical(
+                self, "Ошибка истории", "База истории недоступна."
+            )
             return
         api_key = self.api_key_edit.text().strip()
         prompt = self.prompt_edit.toPlainText().strip()
@@ -454,6 +536,54 @@ class MainWindow(QMainWindow):
             self.aspect_combo.currentText(),
             self.negative_prompt_edit.text().strip(),
         )
+        try:
+            selected = (
+                self.history.get_node(self.selected_generation_id)
+                if self.selected_generation_id is not None
+                else None
+            )
+        except sqlite3.Error as exc:
+            self._log(f"Не удалось прочитать черновик: {exc}")
+            QMessageBox.critical(self, "Ошибка истории", str(exc))
+            return
+        if selected is not None and not selected["image_path"]:
+            generation_id = int(selected["id"])
+            self._generation_parent_id = selected["parent_id"]
+        else:
+            reference_paths = [str(reference.path) for reference in self.references]
+            try:
+                generation_id = self.history.create_draft(
+                    None,
+                    prompt,
+                    self.active_parameters[3],
+                    model,
+                    self.active_parameters[2],
+                    reference_paths,
+                )
+            except (sqlite3.Error, OSError, ValueError) as exc:
+                self._log(f"Не удалось создать черновик генерации: {exc}")
+                QMessageBox.critical(
+                    self, "Ошибка истории", f"Не удалось создать черновик: {exc}"
+                )
+                return
+            self._generation_parent_id = None
+            self.active_draft_id = generation_id
+            self._load_draft_references(generation_id)
+        try:
+            self.history.update_draft(
+                generation_id,
+                prompt,
+                self.active_parameters[3],
+                model,
+                self.active_parameters[2],
+            )
+        except (sqlite3.Error, ValueError) as exc:
+            self._log(f"Не удалось обновить черновик: {exc}")
+            QMessageBox.critical(
+                self, "Ошибка истории", f"Не удалось обновить черновик: {exc}"
+            )
+            return
+        self._generation_node_id = generation_id
 
         client = KodikClient(GenerationConfig(base_url, api_key))
         self.worker = GenerationWorker(
@@ -479,33 +609,35 @@ class MainWindow(QMainWindow):
         self.progress.show()
         self.worker.start()
 
-    def _generation_succeeded(self, images: list) -> None:
-        if self.active_parameters is None:
+    def _generation_succeeded(self, images: list[bytes]) -> None:
+        if self.active_parameters is None or self.history is None:
             self._generation_failed("Потеряны параметры активного запроса.")
             return
+        if self._generation_node_id is None:
+            self._generation_failed("Потерян идентификатор черновика.")
+            return
         prompt, model, aspect_ratio, negative_prompt = self.active_parameters
-        first_path: Path | None = None
         try:
-            for index, image_data in enumerate(images, start=1):
-                image_path = self.storage.save_image(image_data, index)
-                if first_path is None:
-                    first_path = image_path
-                history_item = GenerationHistoryItem(
-                    image_path=str(image_path),
-                    prompt=prompt,
-                    model=model,
-                    aspect_ratio=aspect_ratio,
-                    created_at=datetime.now().isoformat(timespec="seconds"),
-                    negative_prompt=negative_prompt,
+            first_path = Path(
+                self.history.update_result(self._generation_node_id, images[0])
+            ) if images else None
+            for image_data in images[1:]:
+                sibling_id = self.history.create_draft(
+                    self._generation_parent_id,
+                    prompt,
+                    negative_prompt,
+                    model,
+                    aspect_ratio,
+                    [str(reference.path) for reference in self.references],
                 )
-                self.history_items = self.storage.add_history(history_item)
-        except (OSError, ValueError) as exc:
+                self.history.update_result(sibling_id, image_data)
+        except (sqlite3.Error, OSError, ValueError) as exc:
             self._log(f"Ошибка сохранения результата: {exc}")
             QMessageBox.critical(
                 self, "Ошибка сохранения", f"Не удалось сохранить результат: {exc}"
             )
             return
-        self._refresh_history()
+        self._refresh_tree(self._generation_node_id)
         if first_path:
             self._set_current_image(first_path)
         self._log(f"Получено изображений: {len(images)}.")
@@ -562,48 +694,384 @@ class MainWindow(QMainWindow):
             self.worker.deleteLater()
             self.worker = None
 
-    def _refresh_history(self) -> None:
-        self.history_items = self.storage.load_history()
-        self.history_list.clear()
-        for index, entry in enumerate(self.history_items):
-            image_path = Path(entry.image_path)
-            prompt = entry.prompt.replace("\n", " ")
-            if len(prompt) > 48:
-                prompt = prompt[:45] + "..."
-            title = (
-                f"{image_path.name}\n{prompt or '(без промпта)'}\n"
-                f"{entry.model} | {entry.created_at}"
-            )
-            item = QListWidgetItem(title)
+    def _refresh_tree(self, select_id: int | None = None) -> None:
+        """Обновить корневые узлы дерева; потомки подгружаются при раскрытии."""
+        if self.history is None:
+            return
+        self.history_tree.clear()
+        try:
+            for node in self.history.get_children(None):
+                self.history_tree.addTopLevelItem(self._create_tree_item(node))
+            if select_id is not None:
+                self._select_tree_node(select_id)
+        except (sqlite3.Error, OSError, ValueError) as exc:
+            self._log(f"Не удалось обновить дерево генераций: {exc}")
+            QMessageBox.critical(self, "Ошибка истории", str(exc))
+
+    def _create_tree_item(self, node: dict[str, Any]) -> QTreeWidgetItem:
+        generation_id = int(node["id"])
+        title = f"ID {generation_id} | {node['model']} | {node['created_at']}"
+        item = QTreeWidgetItem([title])
+        item.setData(0, Qt.ItemDataRole.UserRole, generation_id)
+        prompt = str(node["prompt"])
+        references: list[dict[str, Any]] = []
+        if self.history is not None:
+            references = self.history.get_references(generation_id)
+        names = [
+            str(reference["original_name"] or Path(reference["file_path"]).name)
+            for reference in references
+        ]
+        item.setToolTip(
+            0,
+            f"Промпт: {prompt or '(пусто)'}"
+            + (f"\nРеференсы: {', '.join(names)}" if names else "\nРеференсы: нет"),
+        )
+        image_path = str(node["image_path"])
+        if image_path and Path(image_path).is_file():
             try:
-                item.setIcon(QIcon(create_thumbnail(image_path.read_bytes(), 64)))
+                item.setIcon(
+                    0, QIcon(create_thumbnail(Path(image_path).read_bytes(), 64))
+                )
             except (OSError, ValueError):
                 pass
-            item.setData(Qt.ItemDataRole.UserRole, index)
-            self.history_list.addItem(item)
+        else:
+            item.setText(0, title + " | Черновик")
+            item.setIcon(
+                0, QApplication.style().standardIcon(QStyle.StandardPixmap.SP_FileIcon)
+            )
+        self._add_tree_placeholder(item)
+        return item
 
-    def _show_history_item(self, item: QListWidgetItem) -> None:
-        index = int(item.data(Qt.ItemDataRole.UserRole))
-        if not 0 <= index < len(self.history_items):
+    def _add_tree_placeholder(self, item: QTreeWidgetItem) -> None:
+        placeholder = QTreeWidgetItem([""])
+        placeholder.setData(0, Qt.ItemDataRole.UserRole + 1, True)
+        item.addChild(placeholder)
+
+    def _load_tree_children(self, item: QTreeWidgetItem) -> None:
+        """Лениво загрузить непосредственных потомков раскрытого узла."""
+        self._ensure_tree_children_loaded(item)
+
+    def _ensure_tree_children_loaded(self, item: QTreeWidgetItem) -> None:
+        if self.history is None:
             return
-        entry = self.history_items[index]
-        self.prompt_edit.setPlainText(entry.prompt)
-        self.negative_prompt_edit.setText(entry.negative_prompt)
-        model_index = self.model_combo.findData(entry.model)
+        if item.data(0, Qt.ItemDataRole.UserRole + 1) == "loaded":
+            return
+        try:
+            while item.childCount():
+                item.takeChild(0)
+            parent_id = int(item.data(0, Qt.ItemDataRole.UserRole))
+            for node in self.history.get_children(parent_id):
+                item.addChild(self._create_tree_item(node))
+            item.setData(0, Qt.ItemDataRole.UserRole + 1, "loaded")
+        except (sqlite3.Error, OSError, ValueError) as exc:
+            self._log(f"Не удалось загрузить потомков генерации: {exc}")
+            QMessageBox.critical(self, "Ошибка истории", str(exc))
+
+    def _select_tree_node(self, generation_id: int) -> None:
+        if self.history is None:
+            return
+        node = self.history.get_node(generation_id)
+        if node is None:
+            return
+        ancestry = [generation_id]
+        parent_id = node["parent_id"]
+        while parent_id is not None:
+            ancestry.append(int(parent_id))
+            parent = self.history.get_node(int(parent_id))
+            if parent is None:
+                break
+            parent_id = parent["parent_id"]
+        ancestry.reverse()
+        current: QTreeWidgetItem | None = None
+        for depth, item_id in enumerate(ancestry):
+            if depth == 0:
+                matches = [
+                    self.history_tree.topLevelItem(index)
+                    for index in range(self.history_tree.topLevelItemCount())
+                ]
+            else:
+                assert current is not None
+                self._ensure_tree_children_loaded(current)
+                current.setExpanded(True)
+                matches = [
+                    current.child(index) for index in range(current.childCount())
+                ]
+            current = next(
+                (
+                    candidate for candidate in matches
+                    if int(candidate.data(0, Qt.ItemDataRole.UserRole)) == item_id
+                ),
+                None,
+            )
+            if current is None:
+                return
+        if current is not None:
+            self.history_tree.setCurrentItem(current)
+            self.history_tree.scrollToItem(current)
+
+    def _on_tree_selection_changed(self, current: QTreeWidgetItem | None) -> None:
+        if (
+            current is None
+            or current.data(0, Qt.ItemDataRole.UserRole) is None
+            or self.history is None
+        ):
+            self.selected_generation_id = None
+            self.active_draft_id = None
+            self.add_result_reference_button.setEnabled(False)
+            return
+        generation_id = int(current.data(0, Qt.ItemDataRole.UserRole))
+        self.selected_generation_id = generation_id
+        try:
+            node = self.history.get_node(generation_id)
+            if node is None:
+                return
+            image_path = str(node["image_path"])
+            if image_path and Path(image_path).is_file():
+                self._set_current_image(Path(image_path))
+                self.add_result_reference_button.setEnabled(True)
+                if self.active_draft_id is None:
+                    self._clear_reference_list_without_persistence()
+            else:
+                self.current_image_path = None
+                self.preview.clear("Черновик")
+                self._set_image_actions_enabled(False)
+                self.add_result_reference_button.setEnabled(False)
+                self.active_draft_id = generation_id
+                self._clear_reference_list_without_persistence()
+                self._load_draft_fields(node)
+                self._load_draft_references(generation_id)
+        except (sqlite3.Error, OSError, ValueError) as exc:
+            self._log(f"Не удалось открыть узел истории: {exc}")
+            QMessageBox.critical(self, "Ошибка истории", str(exc))
+
+    def _set_image_actions_enabled(self, enabled: bool) -> None:
+        for button in (self.open_button, self.save_as_button, self.copy_button):
+            button.setEnabled(enabled)
+
+    def _clear_reference_list_without_persistence(self) -> None:
+        self.references.clear()
+        self.reference_list.clear()
+        self._update_reference_count()
+
+    def _load_draft_fields(self, node: dict[str, Any]) -> None:
+        """Подставить параметры выбранного черновика в форму генерации."""
+        self.prompt_edit.setPlainText(str(node["prompt"]))
+        self.negative_prompt_edit.setText(str(node["negative_prompt"]))
+        model_index = self.model_combo.findData(node["model"])
         if model_index >= 0:
             self.model_combo.setCurrentIndex(model_index)
-        aspect_index = self.aspect_combo.findText(entry.aspect_ratio)
+        aspect_index = self.aspect_combo.findText(node["aspect_ratio"])
         if aspect_index >= 0:
             self.aspect_combo.setCurrentIndex(aspect_index)
-        self._set_current_image(Path(entry.image_path))
+
+    def _load_draft_references(self, generation_id: int) -> None:
+        """Загрузить сохранённые референсы черновика в левую панель."""
+        if self.history is None:
+            return
+        self.references.clear()
+        self.reference_list.clear()
+        try:
+            references = self.history.get_references(generation_id)
+        except sqlite3.Error as exc:
+            self._log(f"Не удалось получить референсы черновика: {exc}")
+            QMessageBox.critical(self, "Ошибка истории", str(exc))
+            return
+        for reference in references:
+            path = Path(reference["file_path"])
+            try:
+                raw_data = path.read_bytes()
+                data_uri = file_to_data_uri(path)
+                thumbnail = create_thumbnail(raw_data)
+            except (OSError, ValueError) as exc:
+                self._log(f"Не удалось загрузить референс {path.name}: {exc}")
+                continue
+            self.references.append(
+                ReferenceImage(path, data_uri, int(reference["id"]))
+            )
+            item = QListWidgetItem(
+                f"{reference['original_name'] or path.name}\n"
+                f"{len(raw_data) / 1024:.1f} KB"
+            )
+            item.setIcon(QIcon(thumbnail))
+            item.setData(Qt.ItemDataRole.UserRole, len(self.references) - 1)
+            self.reference_list.addItem(item)
+        self._update_reference_count()
+
+    def _show_history_context_menu(self, position: QPoint) -> None:
+        item = self.history_tree.itemAt(position)
+        if (
+            item is None
+            or item.data(0, Qt.ItemDataRole.UserRole) is None
+            or self.history is None
+        ):
+            return
+        self.history_tree.setCurrentItem(item)
+        generation_id = int(item.data(0, Qt.ItemDataRole.UserRole))
+        try:
+            node = self.history.get_node(generation_id)
+        except sqlite3.Error as exc:
+            self._log(f"Не удалось открыть узел истории: {exc}")
+            QMessageBox.critical(self, "Ошибка истории", str(exc))
+            return
+        if node is None:
+            return
+        menu = QMenu(self)
+        create_action = menu.addAction("Создать генерацию от этого узла")
+        references_action = menu.addAction("Показать референсы")
+        add_result_action = menu.addAction("Добавить результат в референсы")
+        add_result_action.setEnabled(bool(node["image_path"]))
+        menu.addSeparator()
+        delete_action = menu.addAction("Удалить ветку")
+        action = menu.exec(self.history_tree.viewport().mapToGlobal(position))
+        if action == create_action:
+            self._create_child_draft(generation_id)
+        elif action == references_action:
+            self._show_node_references(generation_id)
+        elif action == add_result_action:
+            self._add_selected_result_as_reference()
+        elif action == delete_action:
+            self._delete_generation_subtree(generation_id)
+
+    def _create_child_draft(self, parent_id: int) -> None:
+        """Создать пустой черновик-потомок и открыть его в форме."""
+        if self.history is None:
+            return
+        try:
+            parent = self.history.get_node(parent_id)
+        except sqlite3.Error as exc:
+            self._log(f"Не удалось прочитать родительскую генерацию: {exc}")
+            QMessageBox.critical(self, "Ошибка истории", str(exc))
+            return
+        if parent is None:
+            return
+        try:
+            self._clear_reference_list_without_persistence()
+            generation_id = self.history.create_draft(
+                parent_id,
+                str(parent["prompt"]),
+                str(parent["negative_prompt"]),
+                str(parent["model"]),
+                str(parent["aspect_ratio"]),
+                [],
+            )
+            self._refresh_tree(generation_id)
+        except (sqlite3.Error, OSError, ValueError) as exc:
+            self._log(f"Не удалось создать дочерний черновик: {exc}")
+            QMessageBox.critical(self, "Ошибка истории", str(exc))
+
+    def _add_selected_result_as_reference(self) -> None:
+        """Добавить результат узла в активный черновик или создать потомка."""
+        if self.history is None or self.selected_generation_id is None:
+            return
+        try:
+            node = self.history.get_node(self.selected_generation_id)
+            if node is None or not node["image_path"]:
+                return
+            result_path = Path(node["image_path"])
+            image_bytes = result_path.read_bytes()
+            target_id = self.active_draft_id
+            if target_id is None:
+                target_id = self.history.create_draft(
+                    int(node["id"]),
+                    str(node["prompt"]),
+                    str(node["negative_prompt"]),
+                    str(node["model"]),
+                    str(node["aspect_ratio"]),
+                    [],
+                )
+                self._refresh_tree(target_id)
+            self.history.add_reference(target_id, image_bytes, result_path.name)
+            self.active_draft_id = target_id
+            self._load_draft_references(target_id)
+            self._log(f"Результат добавлен в референсы черновика ID {target_id}.")
+        except (sqlite3.Error, OSError, ValueError) as exc:
+            self._log(f"Не удалось добавить результат в референсы: {exc}")
+            QMessageBox.critical(self, "Ошибка референса", str(exc))
+
+    def _show_node_references(self, generation_id: int) -> None:
+        """Показать миниатюры и имена референсов узла."""
+        if self.history is None:
+            return
+        dialog = QDialog(self)
+        dialog.setWindowTitle(f"Референсы генерации ID {generation_id}")
+        dialog.resize(480, 360)
+        layout = QVBoxLayout(dialog)
+        listing = QListWidget()
+        listing.setViewMode(QListWidget.ViewMode.IconMode)
+        listing.setIconSize(QSize(96, 96))
+        try:
+            references = self.history.get_references(generation_id)
+            for reference in references:
+                path = Path(reference["file_path"])
+                name = reference["original_name"] or path.name
+                item = QListWidgetItem(str(name))
+                try:
+                    item.setIcon(QIcon(create_thumbnail(path.read_bytes(), 96)))
+                except (OSError, ValueError) as exc:
+                    self._log(f"Не удалось показать референс {path.name}: {exc}")
+                listing.addItem(item)
+        except sqlite3.Error as exc:
+            self._log(f"Не удалось получить референсы генерации: {exc}")
+            QMessageBox.critical(self, "Ошибка истории", str(exc))
+            return
+        layout.addWidget(listing)
+        close_button = QPushButton("Закрыть")
+        close_button.clicked.connect(dialog.accept)
+        layout.addWidget(close_button)
+        dialog.exec()
+
+    def _delete_generation_subtree(self, generation_id: int) -> None:
+        """Подтвердить удаление ветки и синхронизировать дерево/предпросмотр."""
+        if self.history is None:
+            return
+        answer = QMessageBox.question(
+            self,
+            "Удалить ветку",
+            f"Удалить генерацию ID {generation_id} и всех её потомков?",
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        selected_id = self.selected_generation_id
+        try:
+            selection_deleted = (
+                selected_id is not None
+                and self._is_in_subtree(selected_id, generation_id)
+            )
+            active_draft_deleted = (
+                self.active_draft_id is not None
+                and self._is_in_subtree(self.active_draft_id, generation_id)
+            )
+            self.history.delete_subtree(generation_id)
+            if selection_deleted:
+                self.selected_generation_id = None
+                self.current_image_path = None
+                self.preview.clear("Результат появится здесь")
+                self._set_image_actions_enabled(False)
+                self.add_result_reference_button.setEnabled(False)
+            if selection_deleted or active_draft_deleted:
+                self.active_draft_id = None
+                self._clear_reference_list_without_persistence()
+            self._refresh_tree(None if selection_deleted else selected_id)
+        except (sqlite3.Error, OSError, ValueError) as exc:
+            self._log(f"Не удалось удалить ветку: {exc}")
+            QMessageBox.critical(self, "Ошибка удаления", str(exc))
+
+    def _is_in_subtree(self, generation_id: int, ancestor_id: int) -> bool:
+        if self.history is None:
+            return False
+        current = self.history.get_node(generation_id)
+        while current is not None:
+            if int(current["id"]) == ancestor_id:
+                return True
+            parent_id = current["parent_id"]
+            current = self.history.get_node(int(parent_id)) if parent_id else None
+        return False
 
     def _set_current_image(self, image_path: Path) -> None:
         self.current_image_path = image_path
         self.preview.set_image(image_path)
         enabled = not self.preview.source_pixmap.isNull()
-        self.open_button.setEnabled(enabled)
-        self.save_as_button.setEnabled(enabled)
-        self.copy_button.setEnabled(enabled)
+        self._set_image_actions_enabled(enabled)
 
     def _open_current_image(self) -> None:
         if self.current_image_path:

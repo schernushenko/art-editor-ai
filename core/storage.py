@@ -1,16 +1,20 @@
-"""Хранение настроек, истории и файлов результатов."""
+"""Хранение настроек и локальных файлов приложения."""
 
 import base64
 import json
-from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable, Protocol
 
 from PySide6.QtCore import QSettings, QStandardPaths
 from PySide6.QtGui import QImage
 
-from core.models import GenerationHistoryItem
+
+class LegacyHistoryImporter(Protocol):
+    """Минимальный интерфейс для однократного импорта истории."""
+
+    def import_legacy_history(self, entries: list[dict[str, Any]]) -> None:
+        """Перенести записи JSON в постоянное хранилище."""
 
 
 class AppStorage:
@@ -23,9 +27,31 @@ class AppStorage:
         )
         self.app_dir = Path(data_dir) if data_dir else Path.home() / ".kodik-image-studio"
         self.output_dir = self.app_dir / "output"
+        self.references_dir = self.app_dir / "references"
+        self.history_db_path = self.app_dir / "history.db"
         self.history_path = self.app_dir / "history.json"
+        self._history_db_existed = self.history_db_path.exists()
         self.app_dir.mkdir(parents=True, exist_ok=True)
         self.output_dir.mkdir(parents=True, exist_ok=True)
+        self.references_dir.mkdir(parents=True, exist_ok=True)
+
+    def migrate_history(
+        self, importer: LegacyHistoryImporter, logger: Callable[[str], None]
+    ) -> None:
+        """Однократно импортировать старый JSON, если SQLite ещё не существовала."""
+        if self._history_db_existed or not self.history_path.is_file():
+            return
+        try:
+            raw: Any = json.loads(self.history_path.read_text(encoding="utf-8"))
+            entries = raw if isinstance(raw, list) else []
+            importer.import_legacy_history(
+                [entry for entry in entries if isinstance(entry, dict)]
+            )
+            backup = self.app_dir / "history.json.bak"
+            self.history_path.replace(backup)
+            logger(f"История перенесена из history.json ({len(entries)} записей).")
+        except (OSError, ValueError) as exc:
+            logger(f"Не удалось перенести history.json: {exc}")
 
     def get_setting(self, key: str, default: Any = "") -> Any:
         """Получить настройку с заданным значением по умолчанию."""
@@ -71,35 +97,3 @@ class AppStorage:
         if not image.save(str(destination), "PNG"):
             raise OSError(f"Не удалось сохранить изображение: {destination}")
         return destination
-
-    def load_history(self) -> list[GenerationHistoryItem]:
-        """Загрузить не более 20 корректных записей истории."""
-        if not self.history_path.exists():
-            return []
-        try:
-            raw: Any = json.loads(self.history_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            return []
-        if not isinstance(raw, list):
-            return []
-
-        items: list[GenerationHistoryItem] = []
-        for value in raw[:20]:
-            if not isinstance(value, dict):
-                continue
-            try:
-                item = GenerationHistoryItem(**value)
-            except (TypeError, ValueError):
-                continue
-            if isinstance(item.image_path, str) and Path(item.image_path).is_file():
-                items.append(item)
-        return items
-
-    def add_history(self, item: GenerationHistoryItem) -> list[GenerationHistoryItem]:
-        """Добавить запись в начало истории и записать последние 20 элементов."""
-        items = [item, *self.load_history()][:20]
-        self.history_path.write_text(
-            json.dumps([asdict(entry) for entry in items], ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
-        return items

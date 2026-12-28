@@ -43,6 +43,7 @@ class ReferenceImage:
 
     path: Path
     data_uri: str
+    reference_id: int | None = None
 
 
 @dataclass(frozen=True)
@@ -51,15 +52,3 @@ class GenerationConfig:
 
     base_url: str
     api_key: str
-
-
-@dataclass(frozen=True)
-class GenerationHistoryItem:
-    """Сохранённые параметры и результат одной генерации."""
-
-    image_path: str
-    prompt: str
-    model: str
-    aspect_ratio: str
-    created_at: str
-    negative_prompt: str = ""
