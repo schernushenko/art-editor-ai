@@ -97,3 +97,19 @@ class AppStorage:
         if not image.save(str(destination), "PNG"):
             raise OSError(f"Не удалось сохранить изображение: {destination}")
         return destination
+
+    def save_video(self, video_bytes: bytes, index: int = 1) -> Path:
+        """Сохранить MP4 в output/ под уникальным именем."""
+        if not video_bytes:
+            raise ValueError("Нельзя сохранить пустой видеофайл.")
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+        destination = self.output_dir / f"{timestamp}_{index}.mp4"
+        while destination.exists():
+            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+            destination = self.output_dir / f"{timestamp}_{index}.mp4"
+        try:
+            destination.write_bytes(video_bytes)
+        except OSError:
+            destination.unlink(missing_ok=True)
+            raise
+        return destination

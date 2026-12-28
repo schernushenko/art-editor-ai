@@ -1,10 +1,11 @@
 """SQLite-репозиторий дерева генераций и файлов референсов."""
 
+import mimetypes
 import sqlite3
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable, Iterator
+from typing import Any, Callable, Iterator, Literal
 
 from PySide6.QtGui import QImage
 
@@ -58,7 +59,10 @@ class HistoryRepository:
                         model TEXT NOT NULL,
                         aspect_ratio TEXT NOT NULL,
                         created_at TEXT NOT NULL,
-                        deleted_at TEXT NULL
+                        deleted_at TEXT NULL,
+                        media_type TEXT NOT NULL DEFAULT 'image',
+                        duration INTEGER NULL,
+                        resolution TEXT NULL
                     );
                     CREATE TABLE IF NOT EXISTS generation_references (
                         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -67,6 +71,8 @@ class HistoryRepository:
                         order_index INTEGER NOT NULL,
                         file_path TEXT NOT NULL,
                         original_name TEXT NULL,
+                        kind TEXT NOT NULL DEFAULT 'image',
+                        mime_type TEXT NOT NULL DEFAULT 'image/png',
                         UNIQUE(generation_id, order_index)
                     );
                     CREATE TABLE IF NOT EXISTS schema_meta (
@@ -77,12 +83,45 @@ class HistoryRepository:
                         ON generations(parent_id);
                     CREATE INDEX IF NOT EXISTS idx_generations_created
                         ON generations(created_at DESC);
-                    INSERT OR IGNORE INTO schema_meta(key, value)
-                        VALUES ('schema_version', '1');
                     """
+                )
+                self._ensure_column(
+                    connection, "generations", "media_type",
+                    "TEXT NOT NULL DEFAULT 'image'",
+                )
+                self._ensure_column(connection, "generations", "duration", "INTEGER NULL")
+                self._ensure_column(
+                    connection, "generations", "resolution", "TEXT NULL"
+                )
+                self._ensure_column(
+                    connection, "generation_references", "kind",
+                    "TEXT NOT NULL DEFAULT 'image'",
+                )
+                self._ensure_column(
+                    connection, "generation_references", "mime_type",
+                    "TEXT NOT NULL DEFAULT 'image/png'",
+                )
+                connection.execute(
+                    """INSERT INTO schema_meta(key, value)
+                       VALUES ('schema_version', '2')
+                       ON CONFLICT(key) DO UPDATE SET value = excluded.value"""
                 )
         except sqlite3.Error:
             raise
+
+    @staticmethod
+    def _ensure_column(
+        connection: sqlite3.Connection, table: str, column: str, definition: str
+    ) -> None:
+        """Добавить колонку в старую базу, если миграция ещё не выполнялась."""
+        existing = {
+            str(row["name"])
+            for row in connection.execute(f"PRAGMA table_info({table})").fetchall()
+        }
+        if column not in existing:
+            connection.execute(
+                f"ALTER TABLE {table} ADD COLUMN {column} {definition}"
+            )
 
     def _relative_path(self, path: Path) -> str:
         """Преобразовать путь в путь относительно каталога приложения."""
@@ -90,6 +129,31 @@ class HistoryRepository:
 
     def _absolute_path(self, relative_path: str) -> Path:
         return self.storage.app_dir / Path(relative_path)
+
+    @staticmethod
+    def _kind_for_path(path: Path) -> Literal["image", "audio", "video"]:
+        """Определить MIME-категорию по расширению референса."""
+        suffix = path.suffix.lower()
+        if suffix in {".mp3", ".wav", ".ogg"}:
+            return "audio"
+        if suffix == ".mp4":
+            return "video"
+        return "image"
+
+    @staticmethod
+    def _mime_type_for_path(path: Path) -> str | None:
+        """Получить стабильный MIME для поддерживаемых форматов референсов."""
+        mime_types = {
+            ".png": "image/png",
+            ".jpg": "image/jpeg",
+            ".jpeg": "image/jpeg",
+            ".webp": "image/webp",
+            ".mp3": "audio/mpeg",
+            ".wav": "audio/wav",
+            ".ogg": "audio/ogg",
+            ".mp4": "video/mp4",
+        }
+        return mime_types.get(path.suffix.lower()) or mimetypes.guess_type(path.name)[0]
 
     def _save_png(self, image_bytes: bytes, destination: Path) -> None:
         """Проверить изображение и сохранить его в нормализованном PNG."""
@@ -106,6 +170,8 @@ class HistoryRepository:
         generation_id: int,
         image_bytes: bytes,
         original_name: str | None,
+        kind: Literal["image", "audio", "video"] = "image",
+        mime_type: str | None = None,
     ) -> int:
         row = connection.execute(
             """SELECT COALESCE(MAX(order_index), -1) + 1
@@ -113,17 +179,39 @@ class HistoryRepository:
             (generation_id,),
         ).fetchone()
         order_index = int(row[0])
+        if kind not in {"image", "audio", "video"}:
+            raise ValueError(f"Неподдерживаемый тип референса: {kind}")
+        inferred_mime = mime_type or mimetypes.guess_type(original_name or "")[0]
+        if inferred_mime is None:
+            inferred_mime = {
+                "image": "image/png",
+                "audio": "audio/mpeg",
+                "video": "video/mp4",
+            }[kind]
+        extension = Path(original_name).suffix.lower() if original_name else ""
+        if extension not in {
+            ".png", ".jpg", ".jpeg", ".webp", ".mp3", ".wav", ".ogg", ".mp4"
+        }:
+            extension = mimetypes.guess_extension(inferred_mime) or {
+            "image": ".png", "audio": ".mp3", "video": ".mp4"
+            }[kind]
+        if extension == ".jpe":
+            extension = ".jpg"
         destination = self.storage.references_dir / (
-            f"{generation_id}_{order_index}.png"
+            f"{generation_id}_{order_index}{extension}"
         )
-        self._save_png(image_bytes, destination)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_bytes(image_bytes)
         relative_path = self._relative_path(destination)
         try:
             cursor = connection.execute(
                 """INSERT INTO generation_references
-                   (generation_id, order_index, file_path, original_name)
-                   VALUES (?, ?, ?, ?)""",
-                (generation_id, order_index, relative_path, original_name),
+                   (generation_id, order_index, file_path, original_name, kind, mime_type)
+                   VALUES (?, ?, ?, ?, ?, ?)""",
+                (
+                    generation_id, order_index, relative_path, original_name,
+                    kind, inferred_mime,
+                ),
             )
         except sqlite3.Error:
             destination.unlink(missing_ok=True)
@@ -138,6 +226,9 @@ class HistoryRepository:
         model: str,
         aspect_ratio: str,
         reference_paths: list[str],
+        media_type: Literal["image", "video"] = "image",
+        duration: int | None = None,
+        resolution: str | None = None,
     ) -> int:
         """Создать черновик и скопировать его референсы в каталог приложения."""
         copied_files: list[Path] = []
@@ -146,8 +237,8 @@ class HistoryRepository:
                 cursor = connection.execute(
                     """INSERT INTO generations
                        (parent_id, image_path, prompt, negative_prompt, model,
-                        aspect_ratio, created_at)
-                       VALUES (?, '', ?, ?, ?, ?, ?)""",
+                        aspect_ratio, created_at, media_type, duration, resolution)
+                       VALUES (?, '', ?, ?, ?, ?, ?, ?, ?, ?)""",
                     (
                         parent_id,
                         prompt,
@@ -155,6 +246,9 @@ class HistoryRepository:
                         model,
                         aspect_ratio,
                         datetime.now().isoformat(timespec="seconds"),
+                        media_type,
+                        duration,
+                        resolution,
                     ),
                 )
                 generation_id = int(cursor.lastrowid)
@@ -162,7 +256,12 @@ class HistoryRepository:
                     source_path = Path(source)
                     image_bytes = source_path.read_bytes()
                     reference_id = self._insert_reference(
-                        connection, generation_id, image_bytes, source_path.name
+                        connection,
+                        generation_id,
+                        image_bytes,
+                        source_path.name,
+                        kind=self._kind_for_path(source_path),
+                        mime_type=self._mime_type_for_path(source_path),
                     )
                     row = connection.execute(
                         "SELECT file_path FROM generation_references WHERE id = ?",
@@ -175,13 +274,32 @@ class HistoryRepository:
                 path.unlink(missing_ok=True)
             raise
 
-    def update_result(self, generation_id: int, image_bytes: bytes) -> str:
-        """Сохранить PNG-результат черновика и вернуть абсолютный путь к файлу."""
+    def update_result(
+        self,
+        generation_id: int,
+        image_bytes: bytes,
+        media_type: Literal["image", "video"] = "image",
+        duration: int | None = None,
+        resolution: str | None = None,
+        result_path: Path | None = None,
+    ) -> str:
+        """Сохранить результат черновика и вернуть абсолютный путь к файлу."""
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-        destination = self.storage.output_dir / f"{generation_id}_{timestamp}.png"
+        suffix = ".mp4" if media_type == "video" else ".png"
+        destination = result_path or self.storage.output_dir / (
+            f"{generation_id}_{timestamp}{suffix}"
+        )
+        if destination.resolve().parent != self.storage.output_dir.resolve():
+            raise ValueError("Файл результата должен находиться в output/.")
         old_path: str | None = None
         try:
-            self._save_png(image_bytes, destination)
+            if result_path is None:
+                if media_type == "video":
+                    if not image_bytes:
+                        raise ValueError("Сервер вернул пустой видеофайл.")
+                    destination.write_bytes(image_bytes)
+                else:
+                    self._save_png(image_bytes, destination)
             relative_path = self._relative_path(destination)
             with self._connection() as connection:
                 row = connection.execute(
@@ -192,8 +310,10 @@ class HistoryRepository:
                     raise ValueError(f"Генерация {generation_id} не найдена.")
                 old_path = str(row["image_path"]) or None
                 connection.execute(
-                    "UPDATE generations SET image_path = ? WHERE id = ?",
-                    (relative_path, generation_id),
+                    """UPDATE generations
+                       SET image_path = ?, media_type = ?, duration = ?, resolution = ?
+                       WHERE id = ?""",
+                    (relative_path, media_type, duration, resolution, generation_id),
                 )
         except Exception:
             destination.unlink(missing_ok=True)
@@ -209,14 +329,21 @@ class HistoryRepository:
         negative_prompt: str,
         model: str,
         aspect_ratio: str,
+        media_type: Literal["image", "video"] = "image",
+        duration: int | None = None,
+        resolution: str | None = None,
     ) -> None:
         """Обновить параметры черновика перед запуском генерации."""
         with self._connection() as connection:
             cursor = connection.execute(
                 """UPDATE generations
-                   SET prompt = ?, negative_prompt = ?, model = ?, aspect_ratio = ?
+                   SET prompt = ?, negative_prompt = ?, model = ?, aspect_ratio = ?,
+                       media_type = ?, duration = ?, resolution = ?
                    WHERE id = ? AND image_path = ''""",
-                (prompt, negative_prompt, model, aspect_ratio, generation_id),
+                (
+                    prompt, negative_prompt, model, aspect_ratio,
+                    media_type, duration, resolution, generation_id,
+                ),
             )
             if cursor.rowcount == 0:
                 exists = connection.execute(
@@ -230,13 +357,16 @@ class HistoryRepository:
         generation_id: int,
         image_bytes: bytes,
         original_name: str | None,
+        kind: Literal["image", "audio", "video"] = "image",
+        mime_type: str | None = None,
     ) -> int:
         """Сохранить копию референса и вернуть её идентификатор."""
         created_path: Path | None = None
         try:
             with self._connection() as connection:
                 reference_id = self._insert_reference(
-                    connection, generation_id, image_bytes, original_name
+                    connection, generation_id, image_bytes, original_name,
+                    kind, mime_type,
                 )
                 row = connection.execute(
                     "SELECT file_path FROM generation_references WHERE id = ?",

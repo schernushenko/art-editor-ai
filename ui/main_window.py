@@ -17,6 +17,8 @@ from PySide6.QtGui import (
     QPixmap,
     QGuiApplication,
 )
+from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
+from PySide6.QtMultimediaWidgets import QVideoWidget
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -35,7 +37,9 @@ from PySide6.QtWidgets import (
     QPlainTextEdit,
     QProgressBar,
     QPushButton,
+    QSpinBox,
     QSplitter,
+    QStackedWidget,
     QStyle,
     QTreeWidget,
     QTreeWidgetItem,
@@ -43,7 +47,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from core.api_client import KodikClient
+from core.api_client import KodikClient, KodikVideoClient
 from core.models import (
     GenerationConfig,
     ReferenceImage,
@@ -51,14 +55,59 @@ from core.models import (
 from core.history_repo import HistoryRepository
 from core.storage import AppStorage
 from utils.images import create_thumbnail, file_to_data_uri
-from workers.generation_worker import GenerationWorker
+from workers.generation_worker import GenerationWorker, VideoGenerationWorker
 
 
 MODEL_LIMITS = {
     "black-forest-labs/flux-3-image": 10,
     "qwen/qwen-image-3-pro": 3,
 }
+VIDEO_MODEL_CAPABILITIES = {
+    "black-forest-labs/flux-3-1-video": {
+        "label": "Black Forest Labs: FLUX 3.1 Video",
+        "durations": list(range(5, 21)),
+        "resolutions": ["720p", "1080p", "2K", "4K"],
+        "aspect_ratios": ["21:9", "16:9", "4:3", "1:1", "3:4", "9:16", "2:1", "9:21"],
+        "generate_audio": True,
+        "negative_prompt": False,
+    },
+    "x-ai/grok-imagine-video": {
+        "label": "SpaceXSI: Grok Imagine Video",
+        "durations": list(range(1, 16)),
+        "resolutions": ["480p", "720p"],
+        "aspect_ratios": [
+            "16:9", "9:16", "1:1", "4:3", "3:4", "3:2", "2:3", "21:9", "5:2"
+        ],
+        "generate_audio": True,
+        "negative_prompt": False,
+    },
+    "x-ai/grok-imagine-video-1.5": {
+        "label": "SpaceXSI: Grok Imagine Video 1.5",
+        "durations": list(range(1, 16)),
+        "resolutions": ["480p", "720p", "1080p"],
+        "aspect_ratios": [
+            "16:9", "9:16", "1:1", "4:3", "3:4", "3:2", "2:3", "21:9", "5:2"
+        ],
+        "generate_audio": True,
+        "negative_prompt": False,
+    },
+    "bytedance/seedance-2.5": {
+        "label": "ByteDance: Seedance 2.5",
+        "durations": list(range(4, 31)),
+        "resolutions": ["480p", "720p", "1080p"],
+        "aspect_ratios": ["16:9", "4:3", "1:1", "3:4", "9:16", "21:9"],
+        "generate_audio": True,
+        "negative_prompt": False,
+    },
+}
+VIDEO_REFERENCE_LIMIT = 8
+IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp"}
+AUDIO_EXTENSIONS = {".mp3", ".wav", ".ogg"}
+VIDEO_EXTENSIONS = {".mp4"}
 DEFAULT_BASE_URL = "https://api.kodikrouter.ru/v1"
+REFERENCE_FILTER = (
+    "Media (*.png *.jpg *.jpeg *.webp *.mp3 *.wav *.ogg *.mp4)"
+)
 IMAGE_FILTER = "Images (*.png *.jpg *.jpeg *.webp)"
 
 
@@ -157,11 +206,16 @@ class MainWindow(QMainWindow):
         self._generation_node_id: int | None = None
         self._generation_parent_id: int | None = None
         self.current_image_path: Path | None = None
-        self.worker: GenerationWorker | None = None
+        self.worker: GenerationWorker | VideoGenerationWorker | None = None
         self._generation_timed_out = False
         self._generation_started_at: float | None = None
         self._previous_model_index = 0
         self.active_parameters: tuple[str, str, str, str] | None = None
+        self.generation_type = "image"
+        self.current_media_type = "image"
+        self._video_job_id: str | None = None
+        self._video_status = ""
+        self._video_progress: int | None = None
 
         self._build_ui()
         try:
@@ -200,14 +254,48 @@ class MainWindow(QMainWindow):
         connection_form.addRow("", self.remember_key_checkbox)
         left_layout.addLayout(connection_form)
 
+        self.generation_type_combo = QComboBox()
+        self.generation_type_combo.addItem("Изображение", "image")
+        self.generation_type_combo.addItem("Видео", "video")
+        self.generation_type_combo.currentIndexChanged.connect(
+            self._on_generation_type_changed
+        )
         self.model_combo = QComboBox()
-        for model in MODEL_LIMITS:
-            self.model_combo.addItem(model, model)
+        self._populate_model_combo("image")
         self.aspect_combo = QComboBox()
         self.aspect_combo.addItems(["4:3", "16:9", "1:1", "3:2"])
         options_form = QFormLayout()
+        options_form.addRow("Тип:", self.generation_type_combo)
         options_form.addRow("Модель:", self.model_combo)
         options_form.addRow("Соотношение сторон:", self.aspect_combo)
+        self.video_duration = QSpinBox()
+        self.video_duration.setRange(1, 45)
+        self.video_duration.setValue(5)
+        self.video_resolution_combo = QComboBox()
+        self.video_resolution_combo.addItems(["720p", "1080p"])
+        self.generate_audio_checkbox = QCheckBox("Генерировать аудио")
+        self.audio_reference_type_combo = QComboBox()
+        self.audio_reference_type_combo.addItem("audio_url", "audio_url")
+        self.audio_reference_type_combo.addItem("audio", "audio")
+        options_form.addRow("Длительность (сек):", self.video_duration)
+        options_form.addRow("Разрешение:", self.video_resolution_combo)
+        options_form.addRow("", self.generate_audio_checkbox)
+        options_form.addRow("Формат audio ref:", self.audio_reference_type_combo)
+        self.video_parameter_widgets = [
+            self.video_duration,
+            self.video_resolution_combo,
+            self.generate_audio_checkbox,
+            self.audio_reference_type_combo,
+        ]
+        self.video_parameter_labels = [
+            options_form.labelForField(widget) for widget in self.video_parameter_widgets
+        ]
+        for widget, label in zip(
+            self.video_parameter_widgets, self.video_parameter_labels
+        ):
+            widget.hide()
+            if label is not None:
+                label.hide()
         left_layout.addLayout(options_form)
         self.model_combo.currentIndexChanged.connect(self._on_model_changed)
         self.aspect_combo.currentTextChanged.connect(
@@ -221,7 +309,8 @@ class MainWindow(QMainWindow):
         )
         self.prompt_edit.setMinimumHeight(110)
         left_layout.addWidget(self.prompt_edit)
-        left_layout.addWidget(QLabel("Negative prompt (необязательно):"))
+        self.negative_prompt_label = QLabel("Negative prompt (необязательно):")
+        left_layout.addWidget(self.negative_prompt_label)
         self.negative_prompt_edit = QLineEdit()
         left_layout.addWidget(self.negative_prompt_edit)
 
@@ -229,7 +318,7 @@ class MainWindow(QMainWindow):
         self.reference_list = ReferenceListWidget(self._add_reference_files)
         left_layout.addWidget(self.reference_list)
         reference_buttons = QHBoxLayout()
-        add_button = QPushButton("Добавить изображения")
+        add_button = QPushButton("Добавить медиафайлы")
         add_button.clicked.connect(self._choose_reference_files)
         remove_button = QPushButton("Удалить выбранный")
         remove_button.clicked.connect(self._remove_selected_reference)
@@ -258,7 +347,32 @@ class MainWindow(QMainWindow):
         right_panel = QWidget()
         right_layout = QVBoxLayout(right_panel)
         self.preview = PreviewLabel()
-        right_layout.addWidget(self.preview, 3)
+        self.video_widget = QVideoWidget()
+        self.video_audio_output = QAudioOutput(self)
+        self.video_player = QMediaPlayer(self)
+        self.video_player.setAudioOutput(self.video_audio_output)
+        self.video_player.setVideoOutput(self.video_widget)
+        self.preview_stack = QStackedWidget()
+        self.preview_stack.addWidget(self.preview)
+        video_page = QWidget()
+        video_layout = QVBoxLayout(video_page)
+        video_layout.setContentsMargins(0, 0, 0, 0)
+        video_layout.addWidget(self.video_widget, 1)
+        video_controls = QHBoxLayout()
+        self.video_play_button = QPushButton("Play")
+        self.video_play_button.clicked.connect(self.video_player.play)
+        self.video_pause_button = QPushButton("Pause")
+        self.video_pause_button.clicked.connect(self.video_player.pause)
+        self.video_stop_button = QPushButton("Stop")
+        self.video_stop_button.clicked.connect(self.video_player.stop)
+        for button in (
+            self.video_play_button, self.video_pause_button, self.video_stop_button
+        ):
+            button.setEnabled(False)
+            video_controls.addWidget(button)
+        video_layout.addLayout(video_controls)
+        self.preview_stack.addWidget(video_page)
+        right_layout.addWidget(self.preview_stack, 3)
         action_row = QHBoxLayout()
         self.open_button = QPushButton("Открыть файл")
         self.open_button.clicked.connect(self._open_current_image)
@@ -266,6 +380,7 @@ class MainWindow(QMainWindow):
         self.save_as_button.clicked.connect(self._save_current_image_as)
         self.copy_button = QPushButton("Копировать в буфер")
         self.copy_button.clicked.connect(self._copy_current_image)
+        self.copy_button.setText("Копировать изображение")
         self.add_result_reference_button = QPushButton(
             "Добавить результат в референсы"
         )
@@ -323,6 +438,10 @@ class MainWindow(QMainWindow):
         self.base_url_edit.setText(
             str(self.storage.get_setting("base_url", DEFAULT_BASE_URL))
         )
+        generation_type = str(self.storage.get_setting("generation_type", "image"))
+        type_index = self.generation_type_combo.findData(generation_type)
+        if type_index >= 0:
+            self.generation_type_combo.setCurrentIndex(type_index)
         model = str(
             self.storage.get_setting(
                 "model", "black-forest-labs/flux-3-image"
@@ -331,10 +450,31 @@ class MainWindow(QMainWindow):
         index = self.model_combo.findData(model)
         if index >= 0:
             self.model_combo.setCurrentIndex(index)
+        self._on_model_changed(self.model_combo.currentIndex())
         aspect_ratio = str(self.storage.get_setting("aspect_ratio", "4:3"))
         aspect_index = self.aspect_combo.findText(aspect_ratio)
         if aspect_index >= 0:
             self.aspect_combo.setCurrentIndex(aspect_index)
+        self.video_duration.setValue(
+            int(self.storage.get_setting("video_duration", 5))
+        )
+        resolution = str(self.storage.get_setting("video_resolution", "720p"))
+        resolution_index = self.video_resolution_combo.findText(resolution)
+        if resolution_index >= 0:
+            self.video_resolution_combo.setCurrentIndex(resolution_index)
+        audio_reference_type = str(
+            self.storage.get_setting("audio_reference_type", "audio_url")
+        )
+        audio_reference_index = self.audio_reference_type_combo.findData(
+            audio_reference_type
+        )
+        if audio_reference_index >= 0:
+            self.audio_reference_type_combo.setCurrentIndex(audio_reference_index)
+        self.generate_audio_checkbox.setChecked(
+            self.storage.get_setting("generate_audio", False) is True
+            or str(self.storage.get_setting("generate_audio", "false")).lower()
+            == "true"
+        )
         self.remember_key_checkbox.setChecked(
             self.storage.get_setting("remember_api_key", False) is True
             or str(self.storage.get_setting("remember_api_key", "false")).lower()
@@ -359,12 +499,12 @@ class MainWindow(QMainWindow):
         if not hasattr(self, "model_combo"):
             return
         new_model = self.model_combo.itemData(index)
-        limit = MODEL_LIMITS.get(new_model, 0)
+        limit = self._reference_limit()
         if len(self.references) > limit:
             QMessageBox.warning(
                 self,
                 "Слишком много референсов",
-                f"Для модели {new_model} доступно не более {limit} референсов. "
+                f"Для текущего режима доступно не более {limit} референсов. "
                 "Удалите лишние изображения перед сменой модели.",
             )
             self.model_combo.blockSignals(True)
@@ -373,18 +513,98 @@ class MainWindow(QMainWindow):
             return
         self._previous_model_index = index
         self.storage.set_setting("model", new_model)
+        self._update_model_parameters()
         self._update_reference_count()
+
+    def _populate_model_combo(self, generation_type: str) -> None:
+        """Заполнить список проверенными ID image- или video-моделей."""
+        self.model_combo.blockSignals(True)
+        self.model_combo.clear()
+        if generation_type == "video":
+            for model_id, capabilities in VIDEO_MODEL_CAPABILITIES.items():
+                self.model_combo.addItem(capabilities["label"], model_id)
+        else:
+            for model_id in MODEL_LIMITS:
+                self.model_combo.addItem(model_id, model_id)
+        self.model_combo.blockSignals(False)
+        self._previous_model_index = 0
+
+    def _on_generation_type_changed(self, index: int) -> None:
+        """Переключить набор моделей и параметров между image и video."""
+        if not hasattr(self, "model_combo"):
+            return
+        generation_type = str(self.generation_type_combo.itemData(index))
+        if generation_type == self.generation_type:
+            return
+        self.generation_type = generation_type
+        self._populate_model_combo(generation_type)
+        for widget, label in zip(
+            self.video_parameter_widgets, self.video_parameter_labels
+        ):
+            if label is not None:
+                label.setVisible(generation_type == "video")
+            widget.setVisible(generation_type == "video")
+        self.storage.set_setting("generation_type", generation_type)
+        self.storage.set_setting("model", self.model_combo.currentData())
+        self._update_model_parameters()
+        self._update_reference_count()
+
+    def _update_model_parameters(self) -> None:
+        """Подстроить поля формы под параметры выбранной модели."""
+        if self.generation_type == "image":
+            aspect_ratio = self.aspect_combo.currentText()
+            self.aspect_combo.clear()
+            self.aspect_combo.addItems(["4:3", "16:9", "1:1", "3:2"])
+            aspect_index = self.aspect_combo.findText(aspect_ratio)
+            self.aspect_combo.setCurrentIndex(
+                aspect_index if aspect_index >= 0 else 0
+            )
+            self.negative_prompt_label.show()
+            self.negative_prompt_edit.show()
+            return
+        capabilities = VIDEO_MODEL_CAPABILITIES.get(self.model_combo.currentData())
+        if capabilities is None:
+            return
+        self.video_duration.setRange(
+            int(capabilities["durations"][0]),
+            int(capabilities["durations"][-1]),
+        )
+        resolution = str(self.video_resolution_combo.currentText())
+        resolutions = capabilities["resolutions"]
+        self.video_resolution_combo.clear()
+        self.video_resolution_combo.addItems(resolutions)
+        resolution_index = self.video_resolution_combo.findText(resolution)
+        self.video_resolution_combo.setCurrentIndex(
+            resolution_index if resolution_index >= 0 else 0
+        )
+        aspect_ratio = self.aspect_combo.currentText()
+        self.aspect_combo.clear()
+        self.aspect_combo.addItems(capabilities["aspect_ratios"])
+        aspect_index = self.aspect_combo.findText(aspect_ratio)
+        self.aspect_combo.setCurrentIndex(aspect_index if aspect_index >= 0 else 0)
+        audio_supported = bool(capabilities["generate_audio"])
+        self.generate_audio_checkbox.setEnabled(audio_supported)
+        if not audio_supported:
+            self.generate_audio_checkbox.setChecked(False)
+        negative_supported = bool(capabilities["negative_prompt"])
+        self.negative_prompt_label.setVisible(negative_supported)
+        self.negative_prompt_edit.setVisible(negative_supported)
+
+    def _reference_limit(self) -> int:
+        if self.generation_type == "video":
+            return VIDEO_REFERENCE_LIMIT
+        return MODEL_LIMITS.get(self.model_combo.currentData(), 0)
 
     def _choose_reference_files(self) -> None:
         last_dir = str(self.storage.get_setting("last_reference_dir", ""))
         paths, _ = QFileDialog.getOpenFileNames(
-            self, "Выберите изображения", last_dir, IMAGE_FILTER
+            self, "Выберите медиафайлы", last_dir, REFERENCE_FILTER
         )
         if paths:
             self._add_reference_files(paths)
 
     def _add_reference_files(self, paths: list[str]) -> None:
-        limit = MODEL_LIMITS[self.model_combo.currentData()]
+        limit = self._reference_limit()
         accepted = 0
         last_accepted_dir = ""
         if self.active_draft_id is not None and self.history is None:
@@ -398,23 +618,40 @@ class MainWindow(QMainWindow):
                 )
                 break
             image_path = Path(path)
-            if image_path.suffix.lower() not in {".png", ".jpg", ".jpeg", ".webp"}:
+            suffix = image_path.suffix.lower()
+            if suffix in IMAGE_EXTENSIONS:
+                kind = "image"
+            elif suffix in AUDIO_EXTENSIONS:
+                kind = "audio"
+            elif suffix in VIDEO_EXTENSIONS:
+                kind = "video"
+            else:
                 self._log(f"Пропущен неподдерживаемый формат: {image_path.name}")
+                continue
+            if self.generation_type == "image" and kind != "image":
+                self._log(f"Для генерации изображений подходит только image: {image_path.name}")
                 continue
             try:
                 data_uri = file_to_data_uri(image_path)
                 raw_data = image_path.read_bytes()
-                thumbnail = create_thumbnail(raw_data)
+                mime_type = data_uri.split(";", 1)[0][5:]
+                thumbnail = create_thumbnail(raw_data) if kind == "image" else None
             except (OSError, ValueError) as exc:
                 QMessageBox.warning(
                     self, "Не удалось загрузить изображение", f"{image_path.name}: {exc}"
                 )
                 continue
-            reference = ReferenceImage(image_path, data_uri)
+            reference = ReferenceImage(
+                image_path, data_uri, kind=kind, mime_type=mime_type
+            )
             if self.active_draft_id is not None and self.history is not None:
                 try:
                     self.history.add_reference(
-                        self.active_draft_id, raw_data, image_path.name
+                        self.active_draft_id,
+                        raw_data,
+                        image_path.name,
+                        kind=kind,
+                        mime_type=mime_type,
                     )
                 except (sqlite3.Error, OSError, ValueError) as exc:
                     self._log(f"Не удалось сохранить референс: {exc}")
@@ -425,9 +662,17 @@ class MainWindow(QMainWindow):
             else:
                 self.references.append(reference)
                 item = QListWidgetItem(
-                    f"{image_path.name}\n{len(raw_data) / 1024:.1f} KB"
+                    f"{image_path.name}\n{kind} | {len(raw_data) / 1024:.1f} KB"
                 )
-                item.setIcon(QIcon(thumbnail))
+                if thumbnail is not None:
+                    item.setIcon(QIcon(thumbnail))
+                else:
+                    icon = (
+                        QStyle.StandardPixmap.SP_MediaVolume
+                        if kind == "audio"
+                        else QStyle.StandardPixmap.SP_MediaPlay
+                    )
+                    item.setIcon(QApplication.style().standardIcon(icon))
                 item.setData(Qt.ItemDataRole.UserRole, len(self.references) - 1)
                 self.reference_list.addItem(item)
             accepted += 1
@@ -486,9 +731,8 @@ class MainWindow(QMainWindow):
     def _update_reference_count(self) -> None:
         if not hasattr(self, "reference_count_label"):
             return
-        model = self.model_combo.currentData()
         self.reference_count_label.setText(
-            f"{len(self.references)} / {MODEL_LIMITS[model]}"
+            f"{len(self.references)} / {self._reference_limit()}"
         )
 
     def _start_generation(self) -> None:
@@ -504,6 +748,13 @@ class MainWindow(QMainWindow):
         api_key = self.api_key_edit.text().strip()
         prompt = self.prompt_edit.toPlainText().strip()
         model = self.model_combo.currentData()
+        media_type = self.generation_type
+        video_duration = self.video_duration.value() if media_type == "video" else None
+        video_resolution = (
+            self.video_resolution_combo.currentText()
+            if media_type == "video"
+            else None
+        )
         if not api_key:
             QMessageBox.warning(self, "Нужен API Key", "Введите API Key KodikRouter.")
             return
@@ -514,9 +765,18 @@ class MainWindow(QMainWindow):
                 "Введите промпт или добавьте хотя бы один референс.",
             )
             return
-        if len(self.references) > MODEL_LIMITS[model]:
+        if len(self.references) > self._reference_limit():
             QMessageBox.warning(
                 self, "Слишком много референсов", "Уменьшите число референсов."
+            )
+            return
+        if media_type == "image" and any(
+            reference.kind != "image" for reference in self.references
+        ):
+            QMessageBox.warning(
+                self,
+                "Неподдерживаемый референс",
+                "Для генерации изображения используйте только изображения.",
             )
             return
         base_url = self.base_url_edit.text().strip().rstrip("/")
@@ -526,6 +786,19 @@ class MainWindow(QMainWindow):
         self.storage.set_setting("base_url", base_url)
         self.storage.set_setting("model", model)
         self.storage.set_setting("aspect_ratio", self.aspect_combo.currentText())
+        self.storage.set_setting("generation_type", media_type)
+        if media_type == "video":
+            self.storage.set_setting("video_duration", self.video_duration.value())
+            self.storage.set_setting(
+                "video_resolution", self.video_resolution_combo.currentText()
+            )
+            self.storage.set_setting(
+                "generate_audio", self.generate_audio_checkbox.isChecked()
+            )
+            self.storage.set_setting(
+                "audio_reference_type",
+                self.audio_reference_type_combo.currentData(),
+            )
         self.storage.save_api_key(
             api_key, self.remember_key_checkbox.isChecked()
         )
@@ -534,7 +807,10 @@ class MainWindow(QMainWindow):
             prompt,
             model,
             self.aspect_combo.currentText(),
-            self.negative_prompt_edit.text().strip(),
+            self.negative_prompt_edit.text().strip()
+            if media_type == "image"
+            or bool(VIDEO_MODEL_CAPABILITIES[model]["negative_prompt"])
+            else "",
         )
         try:
             selected = (
@@ -559,6 +835,9 @@ class MainWindow(QMainWindow):
                     model,
                     self.active_parameters[2],
                     reference_paths,
+                    media_type=media_type,
+                    duration=video_duration,
+                    resolution=video_resolution,
                 )
             except (sqlite3.Error, OSError, ValueError) as exc:
                 self._log(f"Не удалось создать черновик генерации: {exc}")
@@ -576,6 +855,9 @@ class MainWindow(QMainWindow):
                 self.active_parameters[3],
                 model,
                 self.active_parameters[2],
+                media_type=media_type,
+                duration=video_duration,
+                resolution=video_resolution,
             )
         except (sqlite3.Error, ValueError) as exc:
             self._log(f"Не удалось обновить черновик: {exc}")
@@ -585,17 +867,49 @@ class MainWindow(QMainWindow):
             return
         self._generation_node_id = generation_id
 
-        client = KodikClient(GenerationConfig(base_url, api_key))
-        self.worker = GenerationWorker(
-            client=client,
-            prompt=prompt,
-            references=[reference.data_uri for reference in self.references],
-            model=model,
-            aspect_ratio=self.active_parameters[2],
-            negative_prompt=self.active_parameters[3],
-        )
+        self.generation_type_combo.setEnabled(False)
+        self.model_combo.setEnabled(False)
+        self.aspect_combo.setEnabled(False)
+        for widget in self.video_parameter_widgets:
+            widget.setEnabled(False)
+        self._video_job_id = None
+        self._video_status = ""
+        self._video_progress = None
+        video_worker: VideoGenerationWorker | None = None
+        if media_type == "video":
+            client = KodikVideoClient(GenerationConfig(base_url, api_key))
+            video_worker = VideoGenerationWorker(
+                client=client,
+                prompt=prompt,
+                references=self._video_input_references(),
+                model=model,
+                duration=video_duration or 5,
+                resolution=video_resolution or "720p",
+                aspect_ratio=self.active_parameters[2],
+                generate_audio=self.generate_audio_checkbox.isChecked(),
+                negative_prompt=self.active_parameters[3],
+                video_saver=self.storage.save_video,
+            )
+            self.worker = video_worker
+            video_worker.job_created.connect(self._video_job_created)
+            video_worker.status_updated.connect(self._video_status_updated)
+        else:
+            client = KodikClient(GenerationConfig(base_url, api_key))
+            self.worker = GenerationWorker(
+                client=client,
+                prompt=prompt,
+                references=[reference.data_uri for reference in self.references],
+                model=model,
+                aspect_ratio=self.active_parameters[2],
+                negative_prompt=self.active_parameters[3],
+            )
+            self.progress.setRange(0, 0)
         self.worker.log_message.connect(self._log)
-        self.worker.succeeded.connect(self._generation_succeeded)
+        if media_type == "video":
+            assert video_worker is not None
+            video_worker.result_ready.connect(self._video_generation_succeeded)
+        else:
+            self.worker.succeeded.connect(self._generation_succeeded)
         self.worker.failed.connect(self._generation_failed)
         self.worker.timed_out.connect(self._generation_timed_out_message)
         self.worker.finished.connect(self._worker_finished)
@@ -608,6 +922,80 @@ class MainWindow(QMainWindow):
         self.reset_generation_button.hide()
         self.progress.show()
         self.worker.start()
+
+    def _video_input_references(self) -> list[dict[str, object]]:
+        """Собрать image_url/audio_url/video_url для выбранных референсов."""
+        references: list[dict[str, object]] = []
+        audio_type = str(self.audio_reference_type_combo.currentData())
+        for reference in self.references:
+            kind = reference.kind
+            reference_type = audio_type if kind == "audio" else f"{kind}_url"
+            references.append(
+                {
+                    "type": reference_type,
+                    reference_type: {"url": reference.data_uri},
+                }
+            )
+        return references
+
+    def _video_job_created(self, job: dict[str, Any]) -> None:
+        self._video_job_id = str(job.get("id", ""))
+        self._video_status = str(job.get("status", "pending"))
+        self._log(f"Video job {self._video_job_id}: {self._video_status}.")
+        self._update_generation_status()
+
+    def _video_status_updated(self, job: dict[str, Any]) -> None:
+        self._video_job_id = str(job.get("id", self._video_job_id or ""))
+        self._video_status = str(job.get("status", ""))
+        progress = job.get("progress")
+        self._video_progress = int(progress) if progress is not None else None
+        if self._video_progress is not None:
+            self.progress.setRange(0, 100)
+            self.progress.setValue(max(0, min(100, self._video_progress)))
+        self._log(
+            f"Video job {self._video_job_id}: {self._video_status}"
+            + (
+                f" ({self._video_progress}%)."
+                if self._video_progress is not None
+                else "."
+            )
+        )
+        self._update_generation_status()
+
+    def _video_generation_succeeded(
+        self,
+        video_bytes: bytes,
+        result_path: str,
+        duration: int,
+        resolution: str,
+    ) -> None:
+        if self.history is None or self._generation_node_id is None:
+            self._generation_failed("Потерян идентификатор video job/черновика.")
+            return
+        saved_file = Path(result_path)
+        try:
+            saved_path = self.history.update_result(
+                self._generation_node_id,
+                video_bytes,
+                media_type="video",
+                duration=duration,
+                resolution=resolution,
+                result_path=saved_file,
+            )
+        except (sqlite3.Error, OSError, ValueError) as exc:
+            saved_file.unlink(missing_ok=True)
+            self._log(f"Ошибка сохранения видео: {exc}")
+            QMessageBox.critical(
+                self, "Ошибка сохранения", f"Не удалось сохранить видео: {exc}"
+            )
+            return
+        self._video_status = "completed"
+        self._video_progress = 100
+        self.active_draft_id = None
+        self._refresh_tree(self._generation_node_id)
+        self._display_media(Path(saved_path), "video")
+        self.add_result_reference_button.setEnabled(True)
+        self._log(f"Видео сохранено: {saved_path}")
 
     def _generation_succeeded(self, images: list[bytes]) -> None:
         if self.active_parameters is None or self.history is None:
@@ -629,6 +1017,7 @@ class MainWindow(QMainWindow):
                     model,
                     aspect_ratio,
                     [str(reference.path) for reference in self.references],
+                    media_type="image",
                 )
                 self.history.update_result(sibling_id, image_data)
         except (sqlite3.Error, OSError, ValueError) as exc:
@@ -637,6 +1026,7 @@ class MainWindow(QMainWindow):
                 self, "Ошибка сохранения", f"Не удалось сохранить результат: {exc}"
             )
             return
+        self.active_draft_id = None
         self._refresh_tree(self._generation_node_id)
         if first_path:
             self._set_current_image(first_path)
@@ -668,6 +1058,17 @@ class MainWindow(QMainWindow):
             return
         elapsed = int(time.monotonic() - self._generation_started_at)
         minutes, seconds = divmod(elapsed, 60)
+        if self.generation_type == "video":
+            details = (
+                f"Video job {self._video_job_id or 'создаётся'}"
+                f" | {self._video_status or 'ожидание'}"
+            )
+            if self._video_progress is not None:
+                details += f" | {self._video_progress}%"
+            self.progress_status.setText(
+                f"{details} | прошло {minutes:02d}:{seconds:02d}"
+            )
+            return
         self.progress_status.setText(
             f"Ожидание ответа модели... прошло {minutes:02d}:{seconds:02d}"
         )
@@ -690,6 +1091,15 @@ class MainWindow(QMainWindow):
         else:
             self.generate_button.setEnabled(True)
             self.progress_status.hide()
+        self.progress.setRange(0, 0)
+        self.generation_type_combo.setEnabled(True)
+        self.model_combo.setEnabled(True)
+        self.aspect_combo.setEnabled(True)
+        for widget in self.video_parameter_widgets:
+            widget.setEnabled(True)
+        self._video_job_id = None
+        self._video_status = ""
+        self._video_progress = None
         if self.worker is not None:
             self.worker.deleteLater()
             self.worker = None
@@ -711,6 +1121,9 @@ class MainWindow(QMainWindow):
     def _create_tree_item(self, node: dict[str, Any]) -> QTreeWidgetItem:
         generation_id = int(node["id"])
         title = f"ID {generation_id} | {node['model']} | {node['created_at']}"
+        media_type = str(node.get("media_type", "image"))
+        if media_type == "video":
+            title += " | Видео"
         item = QTreeWidgetItem([title])
         item.setData(0, Qt.ItemDataRole.UserRole, generation_id)
         prompt = str(node["prompt"])
@@ -727,18 +1140,25 @@ class MainWindow(QMainWindow):
             + (f"\nРеференсы: {', '.join(names)}" if names else "\nРеференсы: нет"),
         )
         image_path = str(node["image_path"])
-        if image_path and Path(image_path).is_file():
+        if image_path and media_type == "image" and Path(image_path).is_file():
             try:
                 item.setIcon(
                     0, QIcon(create_thumbnail(Path(image_path).read_bytes(), 64))
                 )
             except (OSError, ValueError):
                 pass
-        else:
-            item.setText(0, title + " | Черновик")
+        elif image_path and media_type == "video":
             item.setIcon(
-                0, QApplication.style().standardIcon(QStyle.StandardPixmap.SP_FileIcon)
+                0, QApplication.style().standardIcon(QStyle.StandardPixmap.SP_MediaPlay)
             )
+        else:
+            if not image_path:
+                item.setText(0, title + " | Черновик")
+                item.setIcon(
+                    0, QApplication.style().standardIcon(
+                        QStyle.StandardPixmap.SP_FileIcon
+                    )
+                )
         self._add_tree_placeholder(item)
         return item
 
@@ -827,12 +1247,20 @@ class MainWindow(QMainWindow):
                 return
             image_path = str(node["image_path"])
             if image_path and Path(image_path).is_file():
-                self._set_current_image(Path(image_path))
+                media_type = str(node.get("media_type", "image"))
+                type_index = self.generation_type_combo.findData(media_type)
+                if type_index >= 0:
+                    self.generation_type_combo.setCurrentIndex(type_index)
+                self._display_media(Path(image_path), media_type)
                 self.add_result_reference_button.setEnabled(True)
                 if self.active_draft_id is None:
                     self._clear_reference_list_without_persistence()
             else:
                 self.current_image_path = None
+                self.current_media_type = str(node.get("media_type", "image"))
+                self._stop_video_player()
+                self._set_video_controls_enabled(False)
+                self.preview_stack.setCurrentIndex(0)
                 self.preview.clear("Черновик")
                 self._set_image_actions_enabled(False)
                 self.add_result_reference_button.setEnabled(False)
@@ -855,6 +1283,10 @@ class MainWindow(QMainWindow):
 
     def _load_draft_fields(self, node: dict[str, Any]) -> None:
         """Подставить параметры выбранного черновика в форму генерации."""
+        media_type = str(node.get("media_type", "image"))
+        type_index = self.generation_type_combo.findData(media_type)
+        if type_index >= 0:
+            self.generation_type_combo.setCurrentIndex(type_index)
         self.prompt_edit.setPlainText(str(node["prompt"]))
         self.negative_prompt_edit.setText(str(node["negative_prompt"]))
         model_index = self.model_combo.findData(node["model"])
@@ -863,6 +1295,14 @@ class MainWindow(QMainWindow):
         aspect_index = self.aspect_combo.findText(node["aspect_ratio"])
         if aspect_index >= 0:
             self.aspect_combo.setCurrentIndex(aspect_index)
+        if node.get("duration") is not None:
+            self.video_duration.setValue(int(node["duration"]))
+        if node.get("resolution"):
+            resolution_index = self.video_resolution_combo.findText(
+                str(node["resolution"])
+            )
+            if resolution_index >= 0:
+                self.video_resolution_combo.setCurrentIndex(resolution_index)
 
     def _load_draft_references(self, generation_id: int) -> None:
         """Загрузить сохранённые референсы черновика в левую панель."""
@@ -880,19 +1320,35 @@ class MainWindow(QMainWindow):
             path = Path(reference["file_path"])
             try:
                 raw_data = path.read_bytes()
-                data_uri = file_to_data_uri(path)
-                thumbnail = create_thumbnail(raw_data)
+                mime_type = str(reference.get("mime_type") or "image/png")
+                data_uri = file_to_data_uri(path, mime_type)
+                kind = str(reference.get("kind", "image"))
+                thumbnail = create_thumbnail(raw_data) if kind == "image" else None
             except (OSError, ValueError) as exc:
                 self._log(f"Не удалось загрузить референс {path.name}: {exc}")
                 continue
             self.references.append(
-                ReferenceImage(path, data_uri, int(reference["id"]))
+                ReferenceImage(
+                    path,
+                    data_uri,
+                    int(reference["id"]),
+                    kind,
+                    mime_type,
+                )
             )
             item = QListWidgetItem(
                 f"{reference['original_name'] or path.name}\n"
-                f"{len(raw_data) / 1024:.1f} KB"
+                f"{kind} | {len(raw_data) / 1024:.1f} KB"
             )
-            item.setIcon(QIcon(thumbnail))
+            if thumbnail is not None:
+                item.setIcon(QIcon(thumbnail))
+            else:
+                icon = (
+                    QStyle.StandardPixmap.SP_MediaVolume
+                    if kind == "audio"
+                    else QStyle.StandardPixmap.SP_MediaPlay
+                )
+                item.setIcon(QApplication.style().standardIcon(icon))
             item.setData(Qt.ItemDataRole.UserRole, len(self.references) - 1)
             self.reference_list.addItem(item)
         self._update_reference_count()
@@ -945,14 +1401,31 @@ class MainWindow(QMainWindow):
         if parent is None:
             return
         try:
+            child_media_type = (
+                "video"
+                if parent.get("media_type", "image") == "image"
+                else self.generation_type
+            )
+            type_index = self.generation_type_combo.findData(child_media_type)
+            if type_index >= 0:
+                self.generation_type_combo.setCurrentIndex(type_index)
+            child_model = (
+                parent["model"]
+                if child_media_type == parent.get("media_type", "image")
+                else self.model_combo.currentData()
+            )
+            child_aspect = str(parent["aspect_ratio"])
+            if self.aspect_combo.findText(child_aspect) < 0:
+                child_aspect = self.aspect_combo.currentText()
             self._clear_reference_list_without_persistence()
             generation_id = self.history.create_draft(
                 parent_id,
                 str(parent["prompt"]),
                 str(parent["negative_prompt"]),
-                str(parent["model"]),
-                str(parent["aspect_ratio"]),
+                str(child_model),
+                child_aspect,
                 [],
+                media_type=child_media_type,
             )
             self._refresh_tree(generation_id)
         except (sqlite3.Error, OSError, ValueError) as exc:
@@ -971,16 +1444,33 @@ class MainWindow(QMainWindow):
             image_bytes = result_path.read_bytes()
             target_id = self.active_draft_id
             if target_id is None:
+                draft_media_type = self.generation_type
+                draft_model = (
+                    node["model"]
+                    if draft_media_type == node.get("media_type", "image")
+                    else self.model_combo.currentData()
+                )
+                draft_aspect = str(node["aspect_ratio"])
+                if self.aspect_combo.findText(draft_aspect) < 0:
+                    draft_aspect = self.aspect_combo.currentText()
                 target_id = self.history.create_draft(
                     int(node["id"]),
                     str(node["prompt"]),
                     str(node["negative_prompt"]),
-                    str(node["model"]),
-                    str(node["aspect_ratio"]),
+                    str(draft_model),
+                    draft_aspect,
                     [],
+                    media_type=draft_media_type,
                 )
                 self._refresh_tree(target_id)
-            self.history.add_reference(target_id, image_bytes, result_path.name)
+            kind = str(node.get("media_type", "image"))
+            self.history.add_reference(
+                target_id,
+                image_bytes,
+                result_path.name,
+                kind=kind,
+                mime_type="video/mp4" if kind == "video" else "image/png",
+            )
             self.active_draft_id = target_id
             self._load_draft_references(target_id)
             self._log(f"Результат добавлен в референсы черновика ID {target_id}.")
@@ -1005,10 +1495,18 @@ class MainWindow(QMainWindow):
                 path = Path(reference["file_path"])
                 name = reference["original_name"] or path.name
                 item = QListWidgetItem(str(name))
-                try:
-                    item.setIcon(QIcon(create_thumbnail(path.read_bytes(), 96)))
-                except (OSError, ValueError) as exc:
-                    self._log(f"Не удалось показать референс {path.name}: {exc}")
+                if reference.get("kind") == "image":
+                    try:
+                        item.setIcon(QIcon(create_thumbnail(path.read_bytes(), 96)))
+                    except (OSError, ValueError) as exc:
+                        self._log(f"Не удалось показать референс {path.name}: {exc}")
+                else:
+                    icon = (
+                        QStyle.StandardPixmap.SP_MediaVolume
+                        if reference.get("kind") == "audio"
+                        else QStyle.StandardPixmap.SP_MediaPlay
+                    )
+                    item.setIcon(QApplication.style().standardIcon(icon))
                 listing.addItem(item)
         except sqlite3.Error as exc:
             self._log(f"Не удалось получить референсы генерации: {exc}")
@@ -1045,6 +1543,10 @@ class MainWindow(QMainWindow):
             if selection_deleted:
                 self.selected_generation_id = None
                 self.current_image_path = None
+                self.current_media_type = "image"
+                self._stop_video_player()
+                self._set_video_controls_enabled(False)
+                self.preview_stack.setCurrentIndex(0)
                 self.preview.clear("Результат появится здесь")
                 self._set_image_actions_enabled(False)
                 self.add_result_reference_button.setEnabled(False)
@@ -1067,11 +1569,44 @@ class MainWindow(QMainWindow):
             current = self.history.get_node(int(parent_id)) if parent_id else None
         return False
 
-    def _set_current_image(self, image_path: Path) -> None:
-        self.current_image_path = image_path
-        self.preview.set_image(image_path)
+    def _stop_video_player(self) -> None:
+        """Остановить плеер и освободить текущий источник."""
+        self.video_player.stop()
+        self.video_player.setSource(QUrl())
+
+    def _set_video_controls_enabled(self, enabled: bool) -> None:
+        for button in (
+            self.video_play_button,
+            self.video_pause_button,
+            self.video_stop_button,
+        ):
+            button.setEnabled(enabled)
+
+    def _display_media(self, media_path: Path, media_type: str) -> None:
+        """Показать выбранное изображение или видео в соответствующей странице."""
+        self.current_image_path = media_path
+        self.current_media_type = media_type
+        if media_type == "video":
+            self.preview.clear("Видеофайл")
+            self.preview_stack.setCurrentIndex(1)
+            self._stop_video_player()
+            self.video_player.setSource(QUrl.fromLocalFile(str(media_path)))
+            self._set_video_controls_enabled(True)
+            self.open_button.setEnabled(True)
+            self.save_as_button.setEnabled(True)
+            self.copy_button.setEnabled(False)
+            return
+        self._stop_video_player()
+        self._set_video_controls_enabled(False)
+        self.preview_stack.setCurrentIndex(0)
+        self.preview.set_image(media_path)
         enabled = not self.preview.source_pixmap.isNull()
-        self._set_image_actions_enabled(enabled)
+        self.open_button.setEnabled(enabled)
+        self.save_as_button.setEnabled(enabled)
+        self.copy_button.setEnabled(enabled)
+
+    def _set_current_image(self, image_path: Path) -> None:
+        self._display_media(image_path, "image")
 
     def _open_current_image(self) -> None:
         if self.current_image_path:
@@ -1080,8 +1615,13 @@ class MainWindow(QMainWindow):
     def _save_current_image_as(self) -> None:
         if not self.current_image_path:
             return
+        media_filter = (
+            "Video (*.mp4)"
+            if self.current_media_type == "video"
+            else IMAGE_FILTER
+        )
         destination, _ = QFileDialog.getSaveFileName(
-            self, "Сохранить изображение", self.current_image_path.name, IMAGE_FILTER
+            self, "Сохранить файл", self.current_image_path.name, media_filter
         )
         if destination:
             try:
@@ -1090,7 +1630,7 @@ class MainWindow(QMainWindow):
                 QMessageBox.critical(self, "Ошибка сохранения", str(exc))
 
     def _copy_current_image(self) -> None:
-        if self.current_image_path:
+        if self.current_image_path and self.current_media_type == "image":
             image = QImage(str(self.current_image_path))
             if not image.isNull():
                 QGuiApplication.clipboard().setImage(image)
@@ -1099,6 +1639,17 @@ class MainWindow(QMainWindow):
         self.storage.set_setting("base_url", self.base_url_edit.text().strip())
         self.storage.set_setting("model", self.model_combo.currentData())
         self.storage.set_setting("aspect_ratio", self.aspect_combo.currentText())
+        self.storage.set_setting("generation_type", self.generation_type)
+        self.storage.set_setting("video_duration", self.video_duration.value())
+        self.storage.set_setting(
+            "video_resolution", self.video_resolution_combo.currentText()
+        )
+        self.storage.set_setting(
+            "generate_audio", self.generate_audio_checkbox.isChecked()
+        )
+        self.storage.set_setting(
+            "audio_reference_type", self.audio_reference_type_combo.currentData()
+        )
         self.storage.save_api_key(
             self.api_key_edit.text().strip(),
             self.remember_key_checkbox.isChecked(),
