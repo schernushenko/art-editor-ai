@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
     QComboBox,
+    QCompleter,
     QDialog,
     QFileDialog,
     QFormLayout,
@@ -216,6 +217,9 @@ class MainWindow(QMainWindow):
         self._generation_timed_out = False
         self._generation_started_at: float | None = None
         self._previous_model_index = 0
+        self._all_models: list[tuple[str, str]] = []
+        self._last_valid_model_id: str | None = None
+        self._model_ui_ready = False
         self.active_parameters: tuple[str, str, str, str] | None = None
         self.generation_type = "image"
         self.current_media_type = "image"
@@ -276,7 +280,23 @@ class MainWindow(QMainWindow):
             self._on_generation_type_changed
         )
         self.model_combo = QComboBox()
+        self.model_combo.setEditable(True)
+        self.model_combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        completer = self.model_combo.completer()
+        completer.setCompletionMode(QCompleter.CompletionMode.PopupCompletion)
+        completer.setFilterMode(Qt.MatchFlag.MatchContains)
+        completer.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
+        completer.activated[str].connect(self._on_model_completion_activated)
         self._populate_model_combo("image")
+        # При открытии списка показываются совпадения текущего фильтра.
+        self.model_combo.lineEdit().textEdited.connect(self._apply_model_filter)
+        self.model_combo.lineEdit().returnPressed.connect(
+            self._accept_first_filtered_model
+        )
+        self.model_combo.lineEdit().editingFinished.connect(
+            self._restore_model_selection
+        )
+        self.model_combo.activated.connect(self._on_model_activated)
         self.aspect_combo = QComboBox()
         self.aspect_combo.addItems(["4:3", "16:9", "1:1", "3:2"])
         options_form = QFormLayout()
@@ -450,6 +470,7 @@ class MainWindow(QMainWindow):
         root_layout.addWidget(self.log_view)
         self.setCentralWidget(root)
         self._update_reference_count()
+        self._model_ui_ready = True
 
     def _load_settings(self) -> None:
         """Загрузить сохранённые значения настроек подключения и модели."""
@@ -468,6 +489,7 @@ class MainWindow(QMainWindow):
         index = self.model_combo.findData(model)
         if index >= 0:
             self.model_combo.setCurrentIndex(index)
+        self._set_model_line_edit_to_selection()
         self._on_model_changed(self.model_combo.currentIndex())
         aspect_ratio = str(self.storage.get_setting("aspect_ratio", "4:3"))
         aspect_index = self.aspect_combo.findText(aspect_ratio)
@@ -671,9 +693,11 @@ class MainWindow(QMainWindow):
         self.toggle_key_button.setText("Скрыть" if visible else "Показать")
 
     def _on_model_changed(self, index: int) -> None:
-        if not hasattr(self, "model_combo"):
+        if not hasattr(self, "model_combo") or index < 0:
             return
         new_model = self.model_combo.itemData(index)
+        if not isinstance(new_model, str) or not new_model:
+            return
         limit = self._reference_limit()
         if len(self.references) > limit:
             QMessageBox.warning(
@@ -682,20 +706,17 @@ class MainWindow(QMainWindow):
                 f"Для текущего режима доступно не более {limit} референсов. "
                 "Удалите лишние изображения перед сменой модели.",
             )
-            self.model_combo.blockSignals(True)
-            self.model_combo.setCurrentIndex(self._previous_model_index)
-            self.model_combo.blockSignals(False)
+            self._restore_previous_valid_model()
             return
         self._previous_model_index = index
+        self._last_valid_model_id = new_model
         self.storage.set_setting("model", new_model)
         self._update_model_parameters()
         self._update_reference_count()
 
     def _populate_model_combo(self, generation_type: str) -> None:
-        """Заполнить список моделей каталога или fallback-списком."""
-        self.model_combo.blockSignals(True)
-        selected_model = str(self.model_combo.currentData() or "")
-        self.model_combo.clear()
+        """Подготовить полный список моделей для выбранного типа генерации."""
+        self._all_models = []
         model_infos = self.catalog_models.get(
             "videos" if generation_type == "video" else "images",
             [],
@@ -707,35 +728,137 @@ class MainWindow(QMainWindow):
                     label = str(capabilities.get("label") or model.id)
                 else:
                     label = model.id
-                self.model_combo.addItem(label, model.id)
+                self._all_models.append((label, model.id))
         elif generation_type == "video":
             for model_id, capabilities in VIDEO_MODEL_CAPABILITIES.items():
-                self.model_combo.addItem(capabilities["label"], model_id)
+                self._all_models.append((capabilities["label"], model_id))
         else:
             for model_id in MODEL_LIMITS:
-                self.model_combo.addItem(model_id, model_id)
+                self._all_models.append((model_id, model_id))
+        self._apply_model_filter("")
+        self._set_model_line_edit_to_selection()
 
-        if selected_model:
-            index = self.model_combo.findData(selected_model)
-            if index >= 0:
-                self.model_combo.setCurrentIndex(index)
-            else:
-                saved_model = str(
-                    self.storage.get_setting("model", "")
-                )
-                index = self.model_combo.findData(saved_model)
-                if index >= 0:
-                    self.model_combo.setCurrentIndex(index)
-        elif self.storage.get_setting("model"):
-            index = self.model_combo.findData(
-                str(self.storage.get_setting("model", ""))
+    def _apply_model_filter(self, text: str) -> None:
+        """Отфильтровать список моделей, сохраняя выбор только из каталога."""
+        query = text.strip().lower()
+        previous_model = self.model_combo.currentData()
+        if not isinstance(previous_model, str) or not previous_model:
+            previous_model = self._last_valid_model_id
+        if not previous_model:
+            saved_model = self.storage.get_setting("model", "")
+            previous_model = str(saved_model) if saved_model else None
+        filtered = [
+            (label, model_id)
+            for label, model_id in self._all_models
+            if not query
+            or query in label.lower()
+            or query in model_id.lower()
+        ]
+        filtered_ids = {model_id for _, model_id in filtered}
+        selected_model = (
+            previous_model
+            if isinstance(previous_model, str) and previous_model in filtered_ids
+            else (filtered[0][1] if filtered else None)
+        )
+
+        was_blocked = self.model_combo.blockSignals(True)
+        self.model_combo.clear()
+        for label, model_id in filtered:
+            self.model_combo.addItem(label, model_id)
+        if filtered:
+            selected_index = self.model_combo.findData(selected_model)
+            self.model_combo.setCurrentIndex(max(0, selected_index))
+        else:
+            self.model_combo.addItem("Нет подходящих моделей", None)
+            self.model_combo.setItemData(
+                0, Qt.ItemFlag.NoItemFlags, Qt.ItemDataRole.UserRole - 1
             )
-            if index >= 0:
-                self.model_combo.setCurrentIndex(index)
-        if self.model_combo.count() and self.model_combo.currentIndex() < 0:
-            self.model_combo.setCurrentIndex(0)
-        self.model_combo.blockSignals(False)
-        self._previous_model_index = 0
+        self.model_combo.lineEdit().setText(text)
+        self.model_combo.blockSignals(was_blocked)
+
+        if filtered:
+            self._previous_model_index = self.model_combo.currentIndex()
+        if filtered and selected_model != previous_model:
+            if self._model_ui_ready:
+                self._on_model_changed(self.model_combo.currentIndex())
+            else:
+                self._last_valid_model_id = selected_model
+
+    def _set_model_line_edit_to_selection(self) -> None:
+        """Показывать label выбранной модели, а не произвольный ввод."""
+        index = self.model_combo.currentIndex()
+        if index < 0 or self.model_combo.itemData(index) is None:
+            return
+        line_edit = self.model_combo.lineEdit()
+        was_blocked = line_edit.blockSignals(True)
+        line_edit.setText(self.model_combo.itemText(index))
+        line_edit.blockSignals(was_blocked)
+
+    def _restore_previous_valid_model(self) -> None:
+        """Вернуть последнюю валидную модель и полный список."""
+        was_blocked = self.model_combo.blockSignals(True)
+        self.model_combo.clear()
+        for label, model_id in self._all_models:
+            self.model_combo.addItem(label, model_id)
+        index = self.model_combo.findData(self._last_valid_model_id)
+        if index < 0 and self.model_combo.count():
+            index = 0
+        self.model_combo.setCurrentIndex(index)
+        self.model_combo.blockSignals(was_blocked)
+        self._previous_model_index = max(index, 0)
+        if index >= 0:
+            self._last_valid_model_id = str(self.model_combo.itemData(index))
+        self._set_model_line_edit_to_selection()
+
+    def _restore_model_selection(self) -> None:
+        """При потере фокуса отменить произвольный текст фильтра."""
+        current_model = self.model_combo.currentData()
+        if not isinstance(current_model, str) or not current_model:
+            current_model = self._last_valid_model_id
+        if current_model:
+            self._last_valid_model_id = current_model
+        self._apply_model_filter("")
+        self._set_model_line_edit_to_selection()
+
+    def _accept_first_filtered_model(self) -> None:
+        """По Enter выбрать первую модель, совпавшую с поисковым текстом."""
+        query = self.model_combo.lineEdit().text().strip().lower()
+        matching = next(
+            (
+                model_id for label, model_id in self._all_models
+                if not query
+                or query in label.lower()
+                or query in model_id.lower()
+            ),
+            None,
+        )
+        if matching is None:
+            self._restore_model_selection()
+            return
+        index = self.model_combo.findData(matching)
+        if index < 0:
+            self._apply_model_filter(query)
+            index = self.model_combo.findData(matching)
+        if index >= 0:
+            self.model_combo.setCurrentIndex(index)
+            self._on_model_activated(index)
+
+    def _on_model_activated(self, index: int) -> None:
+        """После выбора из списка сбросить фильтр и показать полный список."""
+        model_id = self.model_combo.itemData(index)
+        if not isinstance(model_id, str) or not model_id:
+            self._restore_model_selection()
+            return
+        self._last_valid_model_id = model_id
+        self._apply_model_filter("")
+        self._set_model_line_edit_to_selection()
+
+    def _on_model_completion_activated(self, label: str) -> None:
+        """Принять completer-результат только если он есть в текущем списке."""
+        index = self.model_combo.findText(label)
+        if index >= 0 and isinstance(self.model_combo.itemData(index), str):
+            self.model_combo.setCurrentIndex(index)
+            self._on_model_activated(index)
 
     def _on_generation_type_changed(self, index: int) -> None:
         """Переключить набор моделей и параметров между image и video."""
@@ -745,6 +868,10 @@ class MainWindow(QMainWindow):
         if generation_type == self.generation_type:
             return
         self.generation_type = generation_type
+        line_edit = self.model_combo.lineEdit()
+        was_blocked = line_edit.blockSignals(True)
+        line_edit.clear()
+        line_edit.blockSignals(was_blocked)
         self._populate_model_combo(generation_type)
         for widget, label in zip(
             self.video_parameter_widgets, self.video_parameter_labels
@@ -753,7 +880,9 @@ class MainWindow(QMainWindow):
                 label.setVisible(generation_type == "video")
             widget.setVisible(generation_type == "video")
         self.storage.set_setting("generation_type", generation_type)
-        self.storage.set_setting("model", self.model_combo.currentData())
+        selected_model = self.model_combo.currentData()
+        if isinstance(selected_model, str):
+            self.storage.set_setting("model", selected_model)
         self._update_model_parameters()
         self._update_reference_count()
 
