@@ -12,6 +12,7 @@ from core.models import (
     GenerationConfig,
     GenerationRequest,
     GenerationResponse,
+    ModelInfo,
     VideoGenerationRequest,
     VideoJob,
 )
@@ -19,6 +20,89 @@ from core.models import (
 
 class GenerationTimeoutError(RuntimeError):
     """Истекло локальное время ожидания ответа от API."""
+
+
+class KodikCatalogClient:
+    """Получает актуальный каталог моделей KodikRouter вне GUI-потока."""
+
+    def __init__(
+        self,
+        config: GenerationConfig,
+        timeout: int = 30,
+        logger: Optional[Callable[[str], None]] = None,
+    ) -> None:
+        self.config = config
+        self.timeout = timeout
+        self.logger = logger or (lambda _message: None)
+
+    def _safe_error(self, message: str) -> str:
+        key = self.config.api_key
+        return message.replace(key, "[скрытый ключ]") if key else message
+
+    def list_models(self, api_surface: str | None = None) -> list[ModelInfo]:
+        """Загрузить модели каталога и не бросать исключение при сбое сети."""
+        base_url = self.config.base_url.rstrip("/")
+        endpoint = f"{base_url}/catalog/models"
+        params: dict[str, object] = {"limit": 200}
+        if api_surface:
+            params["api_surfaces"] = api_surface
+
+        def request(with_auth: bool) -> requests.Response:
+            headers = {
+                "Accept": "application/json",
+            }
+            if with_auth and self.config.api_key:
+                headers["Authorization"] = f"Bearer {self.config.api_key}"
+            return requests.get(
+                endpoint,
+                params=params,
+                headers=headers,
+                timeout=self.timeout,
+            )
+
+        try:
+            response = request(True)
+            if response.status_code in {401, 403}:
+                self.logger(
+                    f"Каталог ответил {response.status_code}; повтор без Authorization."
+                )
+                response = request(False)
+            response.raise_for_status()
+            body = response.json()
+        except requests.Timeout as exc:
+            self.logger(f"Таймаут загрузки каталога: {self._safe_error(str(exc))}")
+            return []
+        except requests.ConnectionError as exc:
+            self.logger(f"Ошибка сети при загрузке каталога: {self._safe_error(str(exc))}")
+            return []
+        except requests.HTTPError as exc:
+            self.logger(f"Ошибка HTTP каталога: {self._safe_error(str(exc))}")
+            return []
+        except requests.RequestException as exc:
+            self.logger(f"Сбой запроса каталога: {self._safe_error(str(exc))}")
+            return []
+        except ValueError as exc:
+            self.logger(f"Каталог вернул некорректный JSON: {exc}")
+            return []
+
+        entries = body.get("items") if isinstance(body, dict) else None
+        if entries is None and isinstance(body, dict):
+            entries = body.get("data")
+        if not isinstance(entries, list):
+            self.logger("Ответ каталога не содержит массив items/data.")
+            return []
+
+        models: list[ModelInfo] = []
+        for entry in entries:
+            if isinstance(entry, dict):
+                model = ModelInfo.from_dict(entry)
+                if model.id:
+                    models.append(model)
+        self.logger(
+            f"Загружено моделей из каталога: {len(models)}"
+            f"{' (' + api_surface + ')' if api_surface else ''}"
+        )
+        return models
 
 
 class KodikClient:

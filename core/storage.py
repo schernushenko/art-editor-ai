@@ -2,6 +2,7 @@
 
 import base64
 import json
+import os
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Protocol
@@ -30,10 +31,41 @@ class AppStorage:
         self.references_dir = self.app_dir / "references"
         self.history_db_path = self.app_dir / "history.db"
         self.history_path = self.app_dir / "history.json"
+        self.catalog_cache_path = self.app_dir / "catalog_cache.json"
         self._history_db_existed = self.history_db_path.exists()
         self.app_dir.mkdir(parents=True, exist_ok=True)
         self.output_dir.mkdir(parents=True, exist_ok=True)
         self.references_dir.mkdir(parents=True, exist_ok=True)
+
+    def load_catalog_cache(self, ttl_hours: int = 24) -> dict | None:
+        """Загрузить свежий кэш каталога моделей с проверкой TTL."""
+        try:
+            raw = json.loads(self.catalog_cache_path.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict):
+                return None
+            fetched_at = datetime.fromisoformat(str(raw.get("fetched_at", "")))
+            age_seconds = (datetime.now() - fetched_at).total_seconds()
+            if age_seconds < 0 or age_seconds > ttl_hours * 3600:
+                return None
+            surfaces = raw.get("surfaces")
+            return raw if isinstance(surfaces, dict) else None
+        except (OSError, ValueError, json.JSONDecodeError):
+            return None
+
+    def save_catalog_cache(self, data: dict) -> None:
+        """Атомарно сохранить кэш каталога и отметку времени."""
+        payload = dict(data)
+        payload["fetched_at"] = datetime.now().isoformat(timespec="seconds")
+        temporary = self.catalog_cache_path.with_suffix(".json.tmp")
+        try:
+            temporary.write_text(
+                json.dumps(payload, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+            os.replace(temporary, self.catalog_cache_path)
+        except OSError:
+            temporary.unlink(missing_ok=True)
+            raise
 
     def migrate_history(
         self, importer: LegacyHistoryImporter, logger: Callable[[str], None]

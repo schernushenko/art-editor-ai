@@ -3,6 +3,7 @@
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
+from typing import Any
 
 
 class MediaType(str, Enum):
@@ -105,6 +106,63 @@ class VideoJob:
     progress: int | None = None
     result_url: str | None = None
     error: str | None = None
+
+
+@dataclass(frozen=True)
+class ModelInfo:
+    """Информация о модели из каталога KodikRouter."""
+
+    id: str
+    api_surface: str
+    supported_parameters: list[str]
+    max_references: int | None
+    raw: dict[str, Any]
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "ModelInfo":
+        """Устойчиво преобразовать запись каталога в типизированную модель."""
+        model_id = str(
+            data.get("id") or data.get("model") or data.get("slug") or ""
+        )
+
+        surface = data.get("api_surface")
+        if surface is None:
+            surface = data.get("api_surfaces")
+        if isinstance(surface, list):
+            surface = surface[0] if surface else ""
+        api_surface = str(surface or "")
+
+        parameters = data.get("supported_parameters")
+        if parameters is None:
+            parameters = data.get("parameters")
+        if isinstance(parameters, dict):
+            supported = list(parameters.keys())
+        elif isinstance(parameters, list):
+            supported = [str(item) for item in parameters]
+        else:
+            supported = []
+
+        max_references: int | None = None
+        for key in (
+            "max_references",
+            "max_input_references",
+            "max_references_count",
+        ):
+            value = data.get(key)
+            if value is not None:
+                try:
+                    max_references = int(value)
+                except (TypeError, ValueError):
+                    pass
+                break
+
+        return cls(
+            id=model_id,
+            api_surface=api_surface,
+            supported_parameters=supported,
+            max_references=max_references,
+            raw=dict(data),
+        )
 
 
 @dataclass(frozen=True)

@@ -50,12 +50,18 @@ from PySide6.QtWidgets import (
 from core.api_client import KodikClient, KodikVideoClient
 from core.models import (
     GenerationConfig,
+    ModelInfo,
     ReferenceImage,
 )
 from core.history_repo import HistoryRepository
 from core.storage import AppStorage
 from utils.images import create_thumbnail, file_to_data_uri
-from workers.generation_worker import GenerationWorker, VideoGenerationWorker
+from workers.generation_worker import (
+    CatalogFetchWorker,
+    GenerationWorker,
+    ResumeVideoJobsWorker,
+    VideoGenerationWorker,
+)
 
 
 MODEL_LIMITS = {
@@ -216,6 +222,12 @@ class MainWindow(QMainWindow):
         self._video_job_id: str | None = None
         self._video_status = ""
         self._video_progress: int | None = None
+        self.catalog_models: dict[str, list[ModelInfo]] = {
+            "images": [],
+            "videos": [],
+        }
+        self.catalog_worker: CatalogFetchWorker | None = None
+        self.resume_worker: ResumeVideoJobsWorker | None = None
 
         self._build_ui()
         try:
@@ -228,6 +240,9 @@ class MainWindow(QMainWindow):
         self._load_settings()
         if self.history is not None:
             self._refresh_tree()
+            self._start_resume_pending_videos()
+        self._load_catalog_cache()
+        self._start_catalog_fetch()
 
     def _build_ui(self) -> None:
         """Создать все элементы интерфейса и связать их с обработчиками."""
@@ -268,6 +283,9 @@ class MainWindow(QMainWindow):
         options_form.addRow("Тип:", self.generation_type_combo)
         options_form.addRow("Модель:", self.model_combo)
         options_form.addRow("Соотношение сторон:", self.aspect_combo)
+        self.refresh_catalog_button = QPushButton("Обновить каталог моделей")
+        self.refresh_catalog_button.clicked.connect(self._start_catalog_fetch)
+        options_form.addRow("", self.refresh_catalog_button)
         self.video_duration = QSpinBox()
         self.video_duration.setRange(1, 45)
         self.video_duration.setValue(5)
@@ -488,6 +506,163 @@ class MainWindow(QMainWindow):
         timestamp = datetime.now().strftime("%H:%M:%S")
         self.log_view.appendPlainText(f"[{timestamp}] {message}")
 
+    def _load_catalog_cache(self) -> None:
+        """Применить свежий кэш каталога до сетевого обновления."""
+        cache = self.storage.load_catalog_cache(ttl_hours=24)
+        if not cache:
+            return
+        surfaces = cache.get("surfaces", {})
+        for surface in ("images", "videos"):
+            entries = surfaces.get(surface, []) if isinstance(surfaces, dict) else []
+            self.catalog_models[surface] = [
+                ModelInfo.from_dict(entry)
+                for entry in entries
+                if isinstance(entry, dict) and entry.get("id")
+            ]
+        count = len(self.catalog_models["images"]) + len(self.catalog_models["videos"])
+        self._log(
+            f"Каталог моделей: источник кэш, {count} моделей; "
+            f"обновление: {cache.get('fetched_at', 'неизвестно')}."
+        )
+        if hasattr(self, "model_combo"):
+            self._populate_model_combo(self.generation_type)
+            self._update_model_parameters()
+
+    def _start_catalog_fetch(self) -> None:
+        """Запустить сетевое обновление каталога вне GUI-потока."""
+        if self.catalog_worker is not None and self.catalog_worker.isRunning():
+            return
+        config = GenerationConfig(
+            base_url=self.base_url_edit.text().strip() or DEFAULT_BASE_URL,
+            api_key=self.api_key_edit.text().strip(),
+        )
+        self.catalog_worker = CatalogFetchWorker(config)
+        self.catalog_worker.log_message.connect(self._log)
+        self.catalog_worker.fetched.connect(self._on_catalog_fetched)
+        self.catalog_worker.finished.connect(self._catalog_fetch_finished)
+        if hasattr(self, "refresh_catalog_button"):
+            self.refresh_catalog_button.setEnabled(False)
+        self._log("Каталог моделей: запускается сетевое обновление.")
+        self.catalog_worker.start()
+
+    def _on_catalog_fetched(self, data: dict[str, Any]) -> None:
+        """Сохранить и применить актуальный каталог моделей."""
+        surfaces = data.get("surfaces", {})
+        for surface in ("images", "videos"):
+            entries = surfaces.get(surface, []) if isinstance(surfaces, dict) else []
+            self.catalog_models[surface] = [
+                ModelInfo.from_dict(entry)
+                for entry in entries
+                if isinstance(entry, dict) and entry.get("id")
+            ]
+        count = len(self.catalog_models["images"]) + len(self.catalog_models["videos"])
+        if count:
+            try:
+                self.storage.save_catalog_cache(data)
+                source = "сеть"
+            except OSError as exc:
+                source = "сеть"
+                self._log(f"Не удалось сохранить кэш каталога: {exc}")
+        else:
+            source = "fallback"
+        self._log(f"Каталог моделей: источник {source}, всего моделей: {count}.")
+        if count:
+            selected = str(self.model_combo.currentData() or "")
+            self._populate_model_combo(self.generation_type)
+            if selected and self.model_combo.findData(selected) >= 0:
+                self.model_combo.setCurrentIndex(self.model_combo.findData(selected))
+            else:
+                if selected:
+                    self._log(
+                        f"Сохранённая модель недоступна для типа "
+                        f"{self.generation_type}: {selected}; выбрана первая доступная."
+                    )
+            self._update_model_parameters()
+
+    def _catalog_fetch_finished(self) -> None:
+        if hasattr(self, "refresh_catalog_button"):
+            self.refresh_catalog_button.setEnabled(True)
+        self.catalog_worker = None
+
+    def _start_resume_pending_videos(self) -> None:
+        """Восстановить до трёх незавершённых video job при старте."""
+        if self.history is None:
+            return
+        try:
+            jobs = self.history.list_pending_video_jobs()
+        except sqlite3.Error as exc:
+            self._log(f"Не удалось получить незавершённые видео-задачи: {exc}")
+            return
+        if not jobs:
+            return
+        config = GenerationConfig(
+            base_url=self.base_url_edit.text().strip() or DEFAULT_BASE_URL,
+            api_key=self.api_key_edit.text().strip(),
+        )
+        self.resume_worker = ResumeVideoJobsWorker(
+            lambda cfg: KodikVideoClient(cfg),
+            config,
+            jobs,
+            self.storage.save_video,
+            self._log,
+        )
+        self.resume_worker.job_updated.connect(self._on_resume_job_updated)
+        self.resume_worker.log_message.connect(self._log)
+        self.resume_worker.finished_all.connect(self._resume_finished)
+        self._log(
+            f"Восстановление незавершённых видео-задач: найдено {len(jobs)}, "
+            f"запущено до {min(3, len(jobs))}."
+        )
+        self.resume_worker.start()
+
+    def _on_resume_job_updated(self, data: dict[str, Any]) -> None:
+        """Применить результат восстановления задачи к БД и UI."""
+        generation_id = int(data["generation_id"])
+        status = str(data["status"])
+        progress = data.get("progress")
+        error = data.get("error")
+        if self.history is None:
+            return
+        try:
+            if status == "completed":
+                result_path = data.get("result_path")
+                if not result_path:
+                    return
+                self.history.update_result(
+                    generation_id,
+                    b"",
+                    media_type="video",
+                    duration=data.get("duration"),
+                    resolution=data.get("resolution"),
+                    result_path=Path(str(result_path)),
+                )
+                self.history.finish_video_job(generation_id, "completed", 100, None)
+                self.history.clear_video_job(generation_id)
+                self._refresh_tree(generation_id)
+                if self.selected_generation_id == generation_id:
+                    self._display_media(Path(str(result_path)), "video")
+                    self.add_result_reference_button.setEnabled(True)
+            elif status == "failed":
+                self.history.update_video_job(
+                    generation_id, "failed", progress, str(error or "")
+                )
+                self._refresh_tree(generation_id)
+            else:
+                self.history.update_video_job(
+                    generation_id, status, progress, None
+                )
+                self._update_tree_item_status(generation_id, status, progress)
+            self._log(
+                f"Восстановление video job: generation={generation_id}, "
+                f"job_id={data.get('job_id') or '-'}, status={status}, "
+                f"progress={progress if progress is not None else '-'}, error={error or '-'}."
+            )
+        except (sqlite3.Error, OSError, ValueError) as exc:
+            self._log(f"Не удалось применить восстановление видео: {exc}")
+
+    def _resume_finished(self) -> None:
+        self.resume_worker = None
+
     def _toggle_api_key_visibility(self) -> None:
         visible = self.api_key_edit.echoMode() == QLineEdit.EchoMode.Password
         self.api_key_edit.setEchoMode(
@@ -517,15 +692,48 @@ class MainWindow(QMainWindow):
         self._update_reference_count()
 
     def _populate_model_combo(self, generation_type: str) -> None:
-        """Заполнить список проверенными ID image- или video-моделей."""
+        """Заполнить список моделей каталога или fallback-списком."""
         self.model_combo.blockSignals(True)
+        selected_model = str(self.model_combo.currentData() or "")
         self.model_combo.clear()
-        if generation_type == "video":
+        model_infos = self.catalog_models.get(
+            "videos" if generation_type == "video" else "images",
+            [],
+        )
+        if model_infos:
+            for model in model_infos:
+                if generation_type == "video":
+                    capabilities = VIDEO_MODEL_CAPABILITIES.get(model.id, {})
+                    label = str(capabilities.get("label") or model.id)
+                else:
+                    label = model.id
+                self.model_combo.addItem(label, model.id)
+        elif generation_type == "video":
             for model_id, capabilities in VIDEO_MODEL_CAPABILITIES.items():
                 self.model_combo.addItem(capabilities["label"], model_id)
         else:
             for model_id in MODEL_LIMITS:
                 self.model_combo.addItem(model_id, model_id)
+
+        if selected_model:
+            index = self.model_combo.findData(selected_model)
+            if index >= 0:
+                self.model_combo.setCurrentIndex(index)
+            else:
+                saved_model = str(
+                    self.storage.get_setting("model", "")
+                )
+                index = self.model_combo.findData(saved_model)
+                if index >= 0:
+                    self.model_combo.setCurrentIndex(index)
+        elif self.storage.get_setting("model"):
+            index = self.model_combo.findData(
+                str(self.storage.get_setting("model", ""))
+            )
+            if index >= 0:
+                self.model_combo.setCurrentIndex(index)
+        if self.model_combo.count() and self.model_combo.currentIndex() < 0:
+            self.model_combo.setCurrentIndex(0)
         self.model_combo.blockSignals(False)
         self._previous_model_index = 0
 
@@ -564,13 +772,40 @@ class MainWindow(QMainWindow):
             return
         capabilities = VIDEO_MODEL_CAPABILITIES.get(self.model_combo.currentData())
         if capabilities is None:
-            return
+            capabilities = {
+                "durations": list(range(1, 46)),
+                "resolutions": ["480p", "720p", "1080p", "2K", "4K"],
+                "aspect_ratios": ["16:9", "9:16", "1:1", "4:3"],
+                "generate_audio": True,
+                "negative_prompt": False,
+            }
+        model_infos = self.catalog_models.get("videos", [])
+        model_info = next(
+            (item for item in model_infos if item.id == self.model_combo.currentData()),
+            None,
+        )
+        duration_supported = (
+            model_info is None
+            or "duration" in model_info.supported_parameters
+            or "durations" in model_info.supported_parameters
+        )
+        resolution_supported = (
+            model_info is None
+            or "resolution" in model_info.supported_parameters
+            or "resolutions" in model_info.supported_parameters
+        )
+        self.video_duration.setVisible(duration_supported)
+        duration_label = self.video_parameter_labels[0]
+        if duration_label is not None:
+            duration_label.setVisible(duration_supported)
         self.video_duration.setRange(
             int(capabilities["durations"][0]),
             int(capabilities["durations"][-1]),
         )
         resolution = str(self.video_resolution_combo.currentText())
         resolutions = capabilities["resolutions"]
+        if not resolution_supported:
+            resolutions = ["720p"]
         self.video_resolution_combo.clear()
         self.video_resolution_combo.addItems(resolutions)
         resolution_index = self.video_resolution_combo.findText(resolution)
@@ -583,17 +818,45 @@ class MainWindow(QMainWindow):
         aspect_index = self.aspect_combo.findText(aspect_ratio)
         self.aspect_combo.setCurrentIndex(aspect_index if aspect_index >= 0 else 0)
         audio_supported = bool(capabilities["generate_audio"])
+        if model_info is not None:
+            params = model_info.supported_parameters
+            audio_supported = (
+                "generate_audio" in params or "audio" in params
+            ) if params else audio_supported
         self.generate_audio_checkbox.setEnabled(audio_supported)
         if not audio_supported:
             self.generate_audio_checkbox.setChecked(False)
         negative_supported = bool(capabilities["negative_prompt"])
+        if model_info is not None:
+            params = model_info.supported_parameters
+            negative_supported = "negative_prompt" in params if params else negative_supported
         self.negative_prompt_label.setVisible(negative_supported)
         self.negative_prompt_edit.setVisible(negative_supported)
 
     def _reference_limit(self) -> int:
         if self.generation_type == "video":
-            return VIDEO_REFERENCE_LIMIT
-        return MODEL_LIMITS.get(self.model_combo.currentData(), 0)
+            model_info = next(
+                (
+                    item for item in self.catalog_models.get("videos", [])
+                    if item.id == self.model_combo.currentData()
+                ),
+                None,
+            )
+            return (
+                model_info.max_references
+                if model_info and model_info.max_references is not None
+                else VIDEO_REFERENCE_LIMIT
+            )
+        model_info = next(
+            (
+                item for item in self.catalog_models.get("images", [])
+                if item.id == self.model_combo.currentData()
+            ),
+            None,
+        )
+        if model_info and model_info.max_references is not None:
+            return model_info.max_references
+        return MODEL_LIMITS.get(self.model_combo.currentData(), 10)
 
     def _choose_reference_files(self) -> None:
         last_dir = str(self.storage.get_setting("last_reference_dir", ""))
@@ -941,6 +1204,19 @@ class MainWindow(QMainWindow):
     def _video_job_created(self, job: dict[str, Any]) -> None:
         self._video_job_id = str(job.get("id", ""))
         self._video_status = str(job.get("status", "pending"))
+        if self.history is not None and self._generation_node_id is not None:
+            try:
+                self.history.save_video_job(
+                    self._generation_node_id,
+                    self._video_job_id,
+                    job.get("polling_url"),
+                    self._video_status,
+                )
+                self._update_tree_item_status(
+                    self._generation_node_id, self._video_status, None
+                )
+            except sqlite3.Error as exc:
+                self._log(f"Не удалось сохранить video job: {exc}")
         self._log(f"Video job {self._video_job_id}: {self._video_status}.")
         self._update_generation_status()
 
@@ -949,6 +1225,21 @@ class MainWindow(QMainWindow):
         self._video_status = str(job.get("status", ""))
         progress = job.get("progress")
         self._video_progress = int(progress) if progress is not None else None
+        if self.history is not None and self._generation_node_id is not None:
+            try:
+                self.history.update_video_job(
+                    self._generation_node_id,
+                    self._video_status,
+                    self._video_progress,
+                    job.get("error"),
+                )
+                self._update_tree_item_status(
+                    self._generation_node_id,
+                    self._video_status,
+                    self._video_progress,
+                )
+            except sqlite3.Error as exc:
+                self._log(f"Не удалось обновить video job: {exc}")
         if self._video_progress is not None:
             self.progress.setRange(0, 100)
             self.progress.setValue(max(0, min(100, self._video_progress)))
@@ -982,6 +1273,10 @@ class MainWindow(QMainWindow):
                 resolution=resolution,
                 result_path=saved_file,
             )
+            self.history.finish_video_job(
+                self._generation_node_id, "completed", 100, None
+            )
+            self.history.clear_video_job(self._generation_node_id)
         except (sqlite3.Error, OSError, ValueError) as exc:
             saved_file.unlink(missing_ok=True)
             self._log(f"Ошибка сохранения видео: {exc}")
@@ -1034,6 +1329,20 @@ class MainWindow(QMainWindow):
 
     def _generation_failed(self, message: str) -> None:
         self._log(f"Ошибка генерации: {message}")
+        if (
+            self.generation_type == "video"
+            and self.history is not None
+            and self._generation_node_id is not None
+        ):
+            try:
+                self.history.update_video_job(
+                    self._generation_node_id, "failed", None, message
+                )
+                self._update_tree_item_status(
+                    self._generation_node_id, "failed", None
+                )
+            except sqlite3.Error as exc:
+                self._log(f"Не удалось сохранить ошибку video job: {exc}")
         QMessageBox.critical(self, "Ошибка генерации", message)
 
     def _generation_timed_out_message(self, message: str) -> None:
@@ -1042,6 +1351,20 @@ class MainWindow(QMainWindow):
         self._log(
             f"{message} Сервер мог продолжить обработку запроса."
         )
+        if (
+            self.generation_type == "video"
+            and self.history is not None
+            and self._generation_node_id is not None
+        ):
+            try:
+                self.history.update_video_job(
+                    self._generation_node_id, "in_progress", None, message
+                )
+                self._update_tree_item_status(
+                    self._generation_node_id, "in_progress", None
+                )
+            except sqlite3.Error as exc:
+                self._log(f"Не удалось сохранить таймаут video job: {exc}")
         self.progress_status.setText(
             "Ответ не получен; сервер мог продолжить генерацию. "
             "Сбросьте ожидание только если хотите разрешить новый запрос."
@@ -1118,12 +1441,50 @@ class MainWindow(QMainWindow):
             self._log(f"Не удалось обновить дерево генераций: {exc}")
             QMessageBox.critical(self, "Ошибка истории", str(exc))
 
+    def _update_tree_item_status(
+        self, generation_id: int, status: str, progress: int | None
+    ) -> None:
+        """Обновить текст узла истории по идентификатору без перестройки дерева."""
+        def find_item(item: QTreeWidgetItem) -> QTreeWidgetItem | None:
+            if int(item.data(0, Qt.ItemDataRole.UserRole) or -1) == generation_id:
+                return item
+            for index in range(item.childCount()):
+                found = find_item(item.child(index))
+                if found is not None:
+                    return found
+            return None
+
+        item: QTreeWidgetItem | None = None
+        for index in range(self.history_tree.topLevelItemCount()):
+            item = find_item(self.history_tree.topLevelItem(index))
+            if item is not None:
+                break
+        if item is None:
+            return
+        text = item.text(0)
+        for marker in (" | pending", " | in_progress", " | failed"):
+            text = text.split(marker, 1)[0]
+        suffix = f" | {status}"
+        if progress is not None:
+            suffix += f" {progress}%"
+        item.setText(0, text + suffix)
+
     def _create_tree_item(self, node: dict[str, Any]) -> QTreeWidgetItem:
         generation_id = int(node["id"])
         title = f"ID {generation_id} | {node['model']} | {node['created_at']}"
         media_type = str(node.get("media_type", "image"))
+        image_path = str(node["image_path"])
         if media_type == "video":
             title += " | Видео"
+            job_status = str(node.get("job_status") or "")
+            if not image_path and job_status in {"pending", "in_progress", "failed"}:
+                progress = node.get("job_progress")
+                status_text = (
+                    f"{job_status} {progress}%"
+                    if progress is not None
+                    else job_status
+                )
+                title += f" | {status_text}"
         item = QTreeWidgetItem([title])
         item.setData(0, Qt.ItemDataRole.UserRole, generation_id)
         prompt = str(node["prompt"])
@@ -1261,7 +1622,22 @@ class MainWindow(QMainWindow):
                 self._stop_video_player()
                 self._set_video_controls_enabled(False)
                 self.preview_stack.setCurrentIndex(0)
-                self.preview.clear("Черновик")
+                if (
+                    str(node.get("media_type", "image")) == "video"
+                    and str(node.get("job_status") or "") in {
+                        "pending", "in_progress", "failed"
+                    }
+                ):
+                    status = str(node.get("job_status") or "")
+                    progress = node.get("job_progress")
+                    status_label = (
+                        f"{status} {progress}%"
+                        if progress is not None
+                        else status
+                    )
+                    self.preview.clear(f"Видео в обработке / статус: {status_label}")
+                else:
+                    self.preview.clear("Черновик")
                 self._set_image_actions_enabled(False)
                 self.add_result_reference_button.setEnabled(False)
                 self.active_draft_id = generation_id
@@ -1376,8 +1752,22 @@ class MainWindow(QMainWindow):
         references_action = menu.addAction("Показать референсы")
         add_result_action = menu.addAction("Добавить результат в референсы")
         add_result_action.setEnabled(bool(node["image_path"]))
+        check_video_action = None
+        if (
+            str(node.get("media_type", "image")) == "video"
+            and str(node.get("job_status") or "") in {
+                "pending", "in_progress", "failed"
+            }
+            and node.get("job_id")
+        ):
+            check_video_action = menu.addAction("Проверить статус видео")
         menu.addSeparator()
-        delete_action = menu.addAction("Удалить ветку")
+        delete_action = menu.addAction(
+            "Удалить задачу"
+            if str(node.get("media_type", "image")) == "video"
+            and str(node.get("job_status") or "") in {"pending", "in_progress", "failed"}
+            else "Удалить ветку"
+        )
         action = menu.exec(self.history_tree.viewport().mapToGlobal(position))
         if action == create_action:
             self._create_child_draft(generation_id)
@@ -1385,6 +1775,26 @@ class MainWindow(QMainWindow):
             self._show_node_references(generation_id)
         elif action == add_result_action:
             self._add_selected_result_as_reference()
+        elif action == check_video_action:
+            if self.resume_worker is None or not self.resume_worker.isRunning():
+                config = GenerationConfig(
+                    base_url=self.base_url_edit.text().strip() or DEFAULT_BASE_URL,
+                    api_key=self.api_key_edit.text().strip(),
+                )
+                self.resume_worker = ResumeVideoJobsWorker(
+                    lambda cfg: KodikVideoClient(cfg),
+                    config,
+                    [node],
+                    self.storage.save_video,
+                    self._log,
+                )
+                self.resume_worker.job_updated.connect(self._on_resume_job_updated)
+                self.resume_worker.log_message.connect(self._log)
+                self.resume_worker.finished_all.connect(self._resume_finished)
+                self.resume_worker.start()
+                self._log(
+                    f"Проверка video job {node.get('job_id')} запущена вручную."
+                )
         elif action == delete_action:
             self._delete_generation_subtree(generation_id)
 

@@ -251,7 +251,7 @@ class HistoryMediaMigrationTests(unittest.TestCase):
                 ).fetchone()["value"]
             self.assertIn("kind", reference_columns)
             self.assertIn("mime_type", reference_columns)
-            self.assertEqual(version, "2")
+            self.assertEqual(version, "3")
 
     def test_audio_reference_and_video_output_persist_media_metadata(self) -> None:
         with tempfile.TemporaryDirectory() as temp:

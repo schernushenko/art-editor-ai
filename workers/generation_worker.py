@@ -3,14 +3,19 @@
 from dataclasses import asdict
 from pathlib import Path
 from typing import Callable
+import time
+
+import requests
 
 from PySide6.QtCore import QThread, Signal
 
 from core.api_client import (
     GenerationTimeoutError,
+    KodikCatalogClient,
     KodikClient,
     KodikVideoClient,
 )
+from core.models import GenerationConfig
 
 
 class GenerationWorker(QThread):
@@ -128,3 +133,148 @@ class VideoGenerationWorker(QThread):
             self.result_ready.emit(
                 video_bytes, str(self.result_path), self.duration, self.resolution
             )
+
+
+class ResumeVideoJobsWorker(QThread):
+    """Последовательно восстанавливает незавершённые задачи видео."""
+
+    job_updated = Signal(dict)
+    log_message = Signal(str)
+    finished_all = Signal()
+
+    def __init__(
+        self,
+        client_factory: Callable[[GenerationConfig], KodikVideoClient],
+        config: GenerationConfig,
+        jobs: list[dict],
+        video_saver: Callable[[bytes, int], Path],
+        logger=None,
+    ) -> None:
+        super().__init__()
+        self.client_factory = client_factory
+        self.config = config
+        self.jobs = jobs[:3]
+        self.video_saver = video_saver
+        self.logger = logger
+
+    def run(self) -> None:
+        """Опросить до трёх задач и передать результаты через сигналы."""
+        client = self.client_factory(self.config)
+        client.logger = self.log_message.emit
+        for job in self.jobs:
+            generation_id = int(job["id"])
+            job_id = str(job.get("job_id") or "")
+            polling_url = str(job.get("job_polling_url") or "")
+            if not job_id:
+                self.job_updated.emit({
+                    "generation_id": generation_id,
+                    "job_id": "",
+                    "status": "failed",
+                    "progress": None,
+                    "error": "Не сохранён job_id задачи.",
+                    "result_path": None,
+                    "duration": job.get("duration"),
+                    "resolution": job.get("resolution"),
+                })
+                continue
+
+            try:
+                existing_path = str(job.get("image_path") or "")
+                if existing_path:
+                    path = Path(existing_path)
+                    if path.is_absolute() and path.is_file():
+                        self.job_updated.emit({
+                            "generation_id": generation_id,
+                            "job_id": job_id,
+                            "status": "completed",
+                            "progress": 100,
+                            "error": None,
+                            "result_path": str(path),
+                            "duration": job.get("duration"),
+                            "resolution": job.get("resolution"),
+                        })
+                        continue
+                for attempt in range(3):
+                    try:
+                        status = client.poll_status(job_id, polling_url or None)
+                        break
+                    except (GenerationTimeoutError, requests.RequestException, RuntimeError) as exc:
+                        if attempt == 2:
+                            raise
+                        self.log_message.emit(
+                            f"Повтор опроса video job {job_id}: {exc}"
+                        )
+                        time.sleep(2 * (attempt + 1))
+                else:
+                    continue
+
+                progress = status.progress
+                if status.status == "completed":
+                    video_bytes = client.download_content(job_id)
+                    result_path = self.video_saver(video_bytes, 1)
+                    self.job_updated.emit({
+                        "generation_id": generation_id,
+                        "job_id": job_id,
+                        "status": "completed",
+                        "progress": 100,
+                        "error": None,
+                        "result_path": str(result_path),
+                        "duration": job.get("duration"),
+                        "resolution": job.get("resolution"),
+                    })
+                elif status.status == "failed":
+                    self.job_updated.emit({
+                        "generation_id": generation_id,
+                        "job_id": job_id,
+                        "status": "failed",
+                        "progress": progress,
+                        "error": status.error or "Задача видео завершилась ошибкой.",
+                        "result_path": None,
+                        "duration": job.get("duration"),
+                        "resolution": job.get("resolution"),
+                    })
+                else:
+                    status_name = status.status if status.status in {
+                        "pending", "in_progress"
+                    } else "in_progress"
+                    self.job_updated.emit({
+                        "generation_id": generation_id,
+                        "job_id": job_id,
+                        "status": status_name,
+                        "progress": progress,
+                        "error": None,
+                        "result_path": None,
+                        "duration": job.get("duration"),
+                        "resolution": job.get("resolution"),
+                    })
+            except Exception as exc:
+                self.log_message.emit(
+                    f"Не удалось восстановить video job {job_id}: {exc}"
+                )
+            time.sleep(1)
+        self.finished_all.emit()
+
+
+class CatalogFetchWorker(QThread):
+    """Фоново загружает изображения и видео-модели из каталога."""
+
+    fetched = Signal(dict)
+    log_message = Signal(str)
+    finished = Signal()
+
+    def __init__(self, config: GenerationConfig) -> None:
+        super().__init__()
+        self.config = config
+
+    def run(self) -> None:
+        """Получить каталоги обоих типов медиа и передать сырой формат."""
+        client = KodikCatalogClient(self.config, logger=self.log_message.emit)
+        images = client.list_models("images")
+        videos = client.list_models("videos")
+        self.fetched.emit({
+            "surfaces": {
+                "images": [model.raw for model in images],
+                "videos": [model.raw for model in videos],
+            }
+        })
+        self.finished.emit()

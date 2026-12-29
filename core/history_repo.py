@@ -101,9 +101,29 @@ class HistoryRepository:
                     connection, "generation_references", "mime_type",
                     "TEXT NOT NULL DEFAULT 'image/png'",
                 )
+                self._ensure_column(connection, "generations", "job_id", "TEXT NULL")
+                self._ensure_column(
+                    connection, "generations", "job_polling_url", "TEXT NULL"
+                )
+                self._ensure_column(
+                    connection, "generations", "job_status", "TEXT NULL"
+                )
+                self._ensure_column(
+                    connection, "generations", "job_progress", "INTEGER NULL"
+                )
+                self._ensure_column(
+                    connection, "generations", "job_error", "TEXT NULL"
+                )
+                self._ensure_column(
+                    connection, "generations", "job_updated_at", "TEXT NULL"
+                )
+                connection.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_generations_job_status "
+                    "ON generations(job_status)"
+                )
                 connection.execute(
                     """INSERT INTO schema_meta(key, value)
-                       VALUES ('schema_version', '2')
+                       VALUES ('schema_version', '3')
                        ON CONFLICT(key) DO UPDATE SET value = excluded.value"""
                 )
         except sqlite3.Error:
@@ -321,6 +341,76 @@ class HistoryRepository:
         if old_path and old_path != relative_path:
             self._delete_if_unreferenced(old_path)
         return str(destination)
+
+    def save_video_job(
+        self,
+        generation_id: int,
+        job_id: str,
+        polling_url: str | None,
+        status: str = "pending",
+    ) -> None:
+        """Сохранить идентификаторы и начальный статус асинхронного видео."""
+        with self._connection() as connection:
+            connection.execute(
+                """UPDATE generations
+                   SET job_id=?, job_polling_url=?, job_status=?,
+                       job_updated_at=datetime('now')
+                   WHERE id=?""",
+                (job_id, polling_url, status, generation_id),
+            )
+
+    def update_video_job(
+        self,
+        generation_id: int,
+        status: str,
+        progress: int | None = None,
+        error: str | None = None,
+    ) -> None:
+        """Обновить статус или ошибку незавершённой задачи видео."""
+        with self._connection() as connection:
+            connection.execute(
+                """UPDATE generations
+                   SET job_status=?, job_progress=?, job_error=?,
+                       job_updated_at=datetime('now')
+                   WHERE id=?""",
+                (status, progress, error, generation_id),
+            )
+
+    def clear_video_job(self, generation_id: int) -> None:
+        """Очистить поля job после получения финального результата."""
+        with self._connection() as connection:
+            connection.execute(
+                """UPDATE generations
+                   SET job_id=NULL, job_polling_url=NULL, job_status=NULL,
+                       job_progress=NULL, job_error=NULL
+                   WHERE id=?""",
+                (generation_id,),
+            )
+
+    def list_pending_video_jobs(self) -> list[dict[str, Any]]:
+        """Получить незавершённые видео-задачи для восстановления при старте."""
+        with self._connection() as connection:
+            rows = connection.execute(
+                """SELECT * FROM generations
+                   WHERE media_type='video'
+                     AND job_status IN ('pending','in_progress')
+                     AND image_path=''
+                   ORDER BY created_at"""
+            ).fetchall()
+            return [dict(row) for row in rows]
+
+    def finish_video_job(
+        self,
+        generation_id: int,
+        status: str,
+        progress: int | None = None,
+        error: str | None = None,
+    ) -> None:
+        """Фиксировать финальный статус видео, приводя completed к progress=100."""
+        if status == "completed":
+            progress = 100
+            error = None
+        self.update_video_job(generation_id, status, progress, error)
 
     def update_draft(
         self,
