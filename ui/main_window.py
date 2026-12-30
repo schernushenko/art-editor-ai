@@ -1877,6 +1877,7 @@ class MainWindow(QMainWindow):
         if node is None:
             return
         menu = QMenu(self)
+        copy_prompt_action = menu.addAction("Копировать промпт")
         create_action = menu.addAction("Создать генерацию от этого узла")
         references_action = menu.addAction("Показать референсы")
         add_result_action = menu.addAction("Добавить результат в референсы")
@@ -1898,7 +1899,9 @@ class MainWindow(QMainWindow):
             else "Удалить ветку"
         )
         action = menu.exec(self.history_tree.viewport().mapToGlobal(position))
-        if action == create_action:
+        if action == copy_prompt_action:
+            QGuiApplication.clipboard().setText(str(node.get("prompt") or ""))
+        elif action == create_action:
             self._create_child_draft(generation_id)
         elif action == references_action:
             self._show_node_references(generation_id)
