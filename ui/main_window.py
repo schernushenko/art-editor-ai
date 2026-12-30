@@ -27,6 +27,7 @@ from PySide6.QtWidgets import (
     QDialog,
     QFileDialog,
     QFormLayout,
+    QGroupBox,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -38,6 +39,7 @@ from PySide6.QtWidgets import (
     QPlainTextEdit,
     QProgressBar,
     QPushButton,
+    QScrollArea,
     QSpinBox,
     QSplitter,
     QStackedWidget,
@@ -198,6 +200,156 @@ class PreviewLabel(QLabel):
             )
 
 
+class FullscreenReferenceDialog(QDialog):
+    """Полноэкранный просмотр изображения, видео или аудиореференса."""
+
+    def __init__(
+        self, path: Path, kind: str, media_url: str, parent: QWidget | None = None
+    ) -> None:
+        """Создать полноэкранный просмотр выбранного локального медиафайла."""
+        super().__init__(parent)
+        self.setWindowTitle(path.name)
+        self.setStyleSheet("QDialog { background: #101114; color: #eeeeee; }")
+        layout = QVBoxLayout(self)
+        self.stack = QStackedWidget()
+
+        self.image_label = QLabel()
+        self.image_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.image_label.setStyleSheet("QLabel { background: #101114; }")
+        self.source_pixmap = QPixmap(str(path)) if kind == "image" else QPixmap()
+        if self.source_pixmap.isNull() and kind == "image":
+            self.image_label.setText("Не удалось открыть изображение")
+        self.stack.addWidget(self.image_label)
+
+        video_page = QWidget()
+        video_layout = QVBoxLayout(video_page)
+        self.video_widget = QVideoWidget()
+        self.media_status = QLabel(path.name)
+        self.media_status.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.play_button = QPushButton("Воспроизвести")
+        self.play_button.clicked.connect(self._toggle_playback)
+        video_layout.addWidget(self.video_widget, 1)
+        video_layout.addWidget(self.media_status)
+        video_layout.addWidget(self.play_button)
+        self.stack.addWidget(video_page)
+
+        self.audio_output = QAudioOutput(self)
+        self.player = QMediaPlayer(self)
+        self.player.setAudioOutput(self.audio_output)
+        self.player.setVideoOutput(self.video_widget)
+        self.player.playbackStateChanged.connect(self._on_playback_state_changed)
+        self.player.errorOccurred.connect(self._on_playback_error)
+        if kind == "image":
+            self.stack.setCurrentIndex(0)
+        elif kind in {"audio", "video"}:
+            self.player.setSource(QUrl(media_url))
+            self.stack.setCurrentIndex(1)
+            self.media_status.setText(
+                f"{'Аудио' if kind == 'audio' else 'Видео'}: {path.name}"
+            )
+        else:
+            self.media_status.setText("Неподдерживаемый тип медиа")
+            self.play_button.setEnabled(False)
+            self.stack.setCurrentIndex(1)
+
+        close_button = QPushButton("Закрыть (Esc)")
+        close_button.clicked.connect(self.close)
+        layout.addWidget(self.stack, 1)
+        layout.addWidget(close_button)
+        self._scale_image()
+
+    def resizeEvent(self, event) -> None:
+        """Подогнать полноразмерное изображение к текущему окну."""
+        super().resizeEvent(event)
+        self._scale_image()
+
+    def closeEvent(self, event) -> None:
+        """Остановить локальное воспроизведение при закрытии просмотра."""
+        self.player.stop()
+        self.player.setSource(QUrl())
+        super().closeEvent(event)
+
+    def _scale_image(self) -> None:
+        """Масштабировать изображение с сохранением пропорций."""
+        if not self.source_pixmap.isNull():
+            self.image_label.setPixmap(
+                self.source_pixmap.scaled(
+                    self.stack.size(),
+                    Qt.AspectRatioMode.KeepAspectRatio,
+                    Qt.TransformationMode.SmoothTransformation,
+                )
+            )
+
+    def _toggle_playback(self) -> None:
+        """Переключить воспроизведение аудио или видео."""
+        if self.player.isPlaying():
+            self.player.pause()
+        else:
+            self.player.play()
+
+    def _on_playback_state_changed(
+        self, state: QMediaPlayer.PlaybackState
+    ) -> None:
+        """Обновить подпись кнопки по состоянию медиаплеера."""
+        label = "Пауза" if state == QMediaPlayer.PlaybackState.PlayingState else "Воспроизвести"
+        self.play_button.setText(label)
+
+    def _on_playback_error(
+        self, error: QMediaPlayer.Error, error_string: str
+    ) -> None:
+        """Показать сообщение при ошибке открытия медиафайла."""
+        self.media_status.setText(
+            f"Не удалось воспроизвести: {error_string or error}"
+        )
+        self.play_button.setEnabled(False)
+
+
+class ReferencePanel(QWidget):
+    """Левая секция со списком референсов выбранного узла."""
+
+    def __init__(
+        self,
+        on_files_dropped: Callable[[list[str]], None],
+        on_add: Callable[[], None],
+        on_remove: Callable[[], None],
+        on_clear: Callable[[], None],
+        parent: QWidget | None = None,
+    ) -> None:
+        """Создать список референсов и управляющие кнопки."""
+        super().__init__(parent)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(QLabel("Референсы узла"))
+
+        self.reference_list = ReferenceListWidget(on_files_dropped)
+        self.reference_list.setMinimumHeight(115)
+        self.reference_list.setMaximumHeight(175)
+        layout.addWidget(self.reference_list)
+
+        self.empty_label = QLabel("Нет референсов")
+        self.empty_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        layout.addWidget(self.empty_label)
+
+        buttons = QHBoxLayout()
+        add_button = QPushButton("Добавить медиафайлы")
+        add_button.clicked.connect(on_add)
+        remove_button = QPushButton("Удалить выбранный")
+        remove_button.clicked.connect(on_remove)
+        clear_button = QPushButton("Очистить все")
+        clear_button.clicked.connect(on_clear)
+        buttons.addWidget(add_button)
+        buttons.addWidget(remove_button)
+        buttons.addWidget(clear_button)
+        layout.addLayout(buttons)
+
+        self.reference_count_label = QLabel()
+        layout.addWidget(self.reference_count_label)
+
+    def update_empty_state(self) -> None:
+        """Показывать подпись только при пустом списке."""
+        self.empty_label.setVisible(self.reference_list.count() == 0)
+
+
 class MainWindow(QMainWindow):
     """Главное окно: подключение, генерация, предпросмотр и история."""
 
@@ -256,6 +408,8 @@ class MainWindow(QMainWindow):
 
         left_panel = QWidget()
         left_layout = QVBoxLayout(left_panel)
+        left_layout.setContentsMargins(0, 0, 0, 0)
+        connection_group = QGroupBox("Подключение")
         connection_form = QFormLayout()
         self.base_url_edit = QLineEdit(DEFAULT_BASE_URL)
         self.api_key_edit = QLineEdit()
@@ -271,8 +425,27 @@ class MainWindow(QMainWindow):
         connection_form.addRow("Base URL:", self.base_url_edit)
         connection_form.addRow("API Key:", key_widget)
         connection_form.addRow("", self.remember_key_checkbox)
-        left_layout.addLayout(connection_form)
+        connection_group.setLayout(connection_form)
+        left_layout.addWidget(connection_group)
 
+        self.reference_panel = ReferencePanel(
+            self._add_reference_files,
+            self._choose_reference_files,
+            self._remove_selected_reference,
+            self._clear_references,
+        )
+        self.reference_list = self.reference_panel.reference_list
+        self.reference_count_label = self.reference_panel.reference_count_label
+        self.reference_list.setContextMenuPolicy(
+            Qt.ContextMenuPolicy.CustomContextMenu
+        )
+        self.reference_list.customContextMenuRequested.connect(
+            self._show_reference_context_menu
+        )
+        left_layout.addWidget(self.reference_panel)
+
+        generation_group = QGroupBox("Параметры генерации")
+        generation_layout = QVBoxLayout(generation_group)
         self.generation_type_combo = QComboBox()
         self.generation_type_combo.addItem("Изображение", "image")
         self.generation_type_combo.addItem("Видео", "video")
@@ -334,44 +507,27 @@ class MainWindow(QMainWindow):
             widget.hide()
             if label is not None:
                 label.hide()
-        left_layout.addLayout(options_form)
+        generation_layout.addLayout(options_form)
         self.model_combo.currentIndexChanged.connect(self._on_model_changed)
         self.aspect_combo.currentTextChanged.connect(
             lambda value: self.storage.set_setting("aspect_ratio", value)
         )
 
-        left_layout.addWidget(QLabel("Промпт:"))
+        generation_layout.addWidget(QLabel("Промпт:"))
         self.prompt_edit = QPlainTextEdit()
         self.prompt_edit.setPlaceholderText(
             "Опишите, что нужно сделать с референсами..."
         )
         self.prompt_edit.setMinimumHeight(110)
-        left_layout.addWidget(self.prompt_edit)
+        generation_layout.addWidget(self.prompt_edit)
         self.negative_prompt_label = QLabel("Negative prompt (необязательно):")
-        left_layout.addWidget(self.negative_prompt_label)
+        generation_layout.addWidget(self.negative_prompt_label)
         self.negative_prompt_edit = QLineEdit()
-        left_layout.addWidget(self.negative_prompt_edit)
-
-        left_layout.addWidget(QLabel("Референсы:"))
-        self.reference_list = ReferenceListWidget(self._add_reference_files)
-        left_layout.addWidget(self.reference_list)
-        reference_buttons = QHBoxLayout()
-        add_button = QPushButton("Добавить медиафайлы")
-        add_button.clicked.connect(self._choose_reference_files)
-        remove_button = QPushButton("Удалить выбранный")
-        remove_button.clicked.connect(self._remove_selected_reference)
-        clear_button = QPushButton("Очистить все")
-        clear_button.clicked.connect(self._clear_references)
-        reference_buttons.addWidget(add_button)
-        reference_buttons.addWidget(remove_button)
-        reference_buttons.addWidget(clear_button)
-        left_layout.addLayout(reference_buttons)
-        self.reference_count_label = QLabel()
-        left_layout.addWidget(self.reference_count_label)
+        generation_layout.addWidget(self.negative_prompt_edit)
 
         self.generate_button = QPushButton("Сгенерировать")
         self.generate_button.clicked.connect(self._start_generation)
-        left_layout.addWidget(self.generate_button)
+        self.generate_button.setMinimumHeight(36)
         self.reset_generation_button = QPushButton(
             "Сбросить ожидание и разрешить повтор"
         )
@@ -379,11 +535,27 @@ class MainWindow(QMainWindow):
             self._reset_generation_lock
         )
         self.reset_generation_button.hide()
-        left_layout.addWidget(self.reset_generation_button)
-        left_layout.addStretch(1)
+        left_layout.addWidget(generation_group)
+
+        left_scroll = QScrollArea()
+        left_scroll.setWidgetResizable(True)
+        left_scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+        left_scroll.setWidget(left_panel)
+        left_column = QWidget()
+        left_column_layout = QVBoxLayout(left_column)
+        left_column_layout.setContentsMargins(0, 0, 0, 0)
+        left_column_layout.addWidget(left_scroll, 1)
+        left_column_layout.addWidget(self.generate_button)
+        left_column_layout.addWidget(self.reset_generation_button)
 
         right_panel = QWidget()
         right_layout = QVBoxLayout(right_panel)
+        right_layout.setContentsMargins(0, 0, 0, 0)
+        right_splitter = QSplitter(Qt.Orientation.Vertical)
+
+        result_panel = QWidget()
+        result_layout = QVBoxLayout(result_panel)
+        result_layout.addWidget(QLabel("Результат"))
         self.preview = PreviewLabel()
         self.video_widget = QVideoWidget()
         self.video_audio_output = QAudioOutput(self)
@@ -398,7 +570,7 @@ class MainWindow(QMainWindow):
         video_layout.addWidget(self.video_widget, 1)
         video_controls = QHBoxLayout()
         self.video_play_button = QPushButton("Play")
-        self.video_play_button.clicked.connect(self.video_player.play)
+        self.video_play_button.clicked.connect(self._play_result_video)
         self.video_pause_button = QPushButton("Pause")
         self.video_pause_button.clicked.connect(self.video_player.pause)
         self.video_stop_button = QPushButton("Stop")
@@ -410,7 +582,7 @@ class MainWindow(QMainWindow):
             video_controls.addWidget(button)
         video_layout.addLayout(video_controls)
         self.preview_stack.addWidget(video_page)
-        right_layout.addWidget(self.preview_stack, 3)
+        result_layout.addWidget(self.preview_stack, 1)
         action_row = QHBoxLayout()
         self.open_button = QPushButton("Открыть файл")
         self.open_button.clicked.connect(self._open_current_image)
@@ -433,9 +605,11 @@ class MainWindow(QMainWindow):
         ):
             button.setEnabled(False)
             action_row.addWidget(button)
-        right_layout.addLayout(action_row)
+        result_layout.addLayout(action_row)
 
-        right_layout.addWidget(QLabel("Дерево генераций"))
+        history_panel = QWidget()
+        history_layout = QVBoxLayout(history_panel)
+        history_layout.addWidget(QLabel("Дерево генераций"))
         self.history_tree = QTreeWidget()
         self.history_tree.setHeaderHidden(True)
         self.history_tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
@@ -444,12 +618,19 @@ class MainWindow(QMainWindow):
         )
         self.history_tree.itemExpanded.connect(self._load_tree_children)
         self.history_tree.currentItemChanged.connect(self._on_tree_selection_changed)
-        right_layout.addWidget(self.history_tree, 2)
+        history_layout.addWidget(self.history_tree, 1)
 
-        splitter.addWidget(left_panel)
+        right_splitter.addWidget(result_panel)
+        right_splitter.addWidget(history_panel)
+        right_splitter.setStretchFactor(0, 3)
+        right_splitter.setStretchFactor(1, 2)
+        right_layout.addWidget(right_splitter)
+
+        splitter.addWidget(left_column)
         splitter.addWidget(right_panel)
-        splitter.setStretchFactor(0, 4)
-        splitter.setStretchFactor(1, 5)
+        splitter.setStretchFactor(0, 35)
+        splitter.setStretchFactor(1, 65)
+        splitter.setSizes([410, 770])
         root_layout.addWidget(splitter, 1)
 
         self.progress = QProgressBar()
@@ -1001,11 +1182,48 @@ class MainWindow(QMainWindow):
         if paths:
             self._add_reference_files(paths)
 
+    def _show_reference_context_menu(self, position: QPoint) -> None:
+        """Открыть контекстное меню выбранного референса."""
+        item = self.reference_list.itemAt(position)
+        if item is None:
+            return
+        self.reference_list.setCurrentItem(item)
+        action = QMenu(self.reference_list)
+        view_action = action.addAction("Открыть на весь экран")
+        selected = action.exec(self.reference_list.viewport().mapToGlobal(position))
+        if selected != view_action:
+            return
+        index = item.data(Qt.ItemDataRole.UserRole)
+        if not isinstance(index, int) or not 0 <= index < len(self.references):
+            return
+        reference = self.references[index]
+        if not reference.path.is_file():
+            QMessageBox.warning(
+                self,
+                "Файл не найден",
+                f"Не удалось найти референс:\n{reference.path}",
+            )
+            return
+        self._stop_video_player()
+        dialog = FullscreenReferenceDialog(
+            reference.path,
+            reference.kind,
+            self.storage.get_media_url(reference.path),
+            self,
+        )
+        dialog.showFullScreen()
+        dialog.exec()
+
     def _add_reference_files(self, paths: list[str]) -> None:
         limit = self._reference_limit()
         accepted = 0
         last_accepted_dir = ""
-        if self.active_draft_id is not None and self.history is None:
+        owner_id = (
+            self.active_draft_id
+            if self.active_draft_id is not None
+            else self.selected_generation_id
+        )
+        if owner_id is not None and self.history is None:
             return
         for path in paths:
             if len(self.references) >= limit:
@@ -1042,10 +1260,10 @@ class MainWindow(QMainWindow):
             reference = ReferenceImage(
                 image_path, data_uri, kind=kind, mime_type=mime_type
             )
-            if self.active_draft_id is not None and self.history is not None:
+            if owner_id is not None and self.history is not None:
                 try:
                     self.history.add_reference(
-                        self.active_draft_id,
+                        owner_id,
                         raw_data,
                         image_path.name,
                         kind=kind,
@@ -1075,13 +1293,14 @@ class MainWindow(QMainWindow):
                 self.reference_list.addItem(item)
             accepted += 1
             last_accepted_dir = str(image_path.parent)
-        if self.active_draft_id is not None and accepted:
-            self._load_draft_references(self.active_draft_id)
+        if owner_id is not None and accepted:
+            self._load_node_references(owner_id)
         if accepted:
             self.storage.set_setting(
                 "last_reference_dir", last_accepted_dir
             )
         self._update_reference_count()
+        self.reference_panel.update_empty_state()
 
     def _remove_selected_reference(self) -> None:
         selected = sorted(
@@ -1109,11 +1328,19 @@ class MainWindow(QMainWindow):
             self.reference_list.takeItem(self.reference_list.row(item))
         self._reindex_reference_items()
         self._update_reference_count()
+        self.reference_panel.update_empty_state()
+        if self.reference_list.count():
+            self.reference_list.setCurrentRow(0)
 
     def _clear_references(self) -> None:
-        if self.active_draft_id is not None and self.history is not None:
+        owner_id = (
+            self.active_draft_id
+            if self.active_draft_id is not None
+            else self.selected_generation_id
+        )
+        if owner_id is not None and self.history is not None:
             try:
-                self.history.clear_references(self.active_draft_id)
+                self.history.clear_references(owner_id)
             except (sqlite3.Error, OSError) as exc:
                 self._log(f"Не удалось очистить референсы черновика: {exc}")
                 QMessageBox.critical(self, "Ошибка референсов", str(exc))
@@ -1121,6 +1348,7 @@ class MainWindow(QMainWindow):
         self.references.clear()
         self.reference_list.clear()
         self._update_reference_count()
+        self.reference_panel.update_empty_state()
 
     def _reindex_reference_items(self) -> None:
         for index in range(self.reference_list.count()):
@@ -1739,28 +1967,46 @@ class MainWindow(QMainWindow):
         ):
             self.selected_generation_id = None
             self.active_draft_id = None
+            self.current_image_path = None
+            self.current_media_type = "image"
+            self._stop_video_player()
+            self.preview_stack.setCurrentIndex(0)
+            self.preview.clear("Результат появится здесь")
+            self._set_video_controls_enabled(False)
+            self._clear_reference_list_without_persistence()
+            self._set_image_actions_enabled(False)
             self.add_result_reference_button.setEnabled(False)
             return
         generation_id = int(current.data(0, Qt.ItemDataRole.UserRole))
         self.selected_generation_id = generation_id
+        self._stop_video_player()
         try:
             node = self.history.get_node(generation_id)
             if node is None:
                 return
             image_path = str(node["image_path"])
-            if image_path and Path(image_path).is_file():
+            if image_path:
+                self.active_draft_id = None
                 media_type = str(node.get("media_type", "image"))
                 type_index = self.generation_type_combo.findData(media_type)
                 if type_index >= 0:
                     self.generation_type_combo.setCurrentIndex(type_index)
-                self._display_media(Path(image_path), media_type)
-                self.add_result_reference_button.setEnabled(True)
-                if self.active_draft_id is None:
-                    self._clear_reference_list_without_persistence()
+                result_path = Path(image_path)
+                if result_path.is_file():
+                    self._display_media(result_path, media_type)
+                    self.add_result_reference_button.setEnabled(True)
+                else:
+                    self.current_image_path = None
+                    self.current_media_type = media_type
+                    self.preview_stack.setCurrentIndex(0)
+                    self.preview.clear("Не удалось открыть результат")
+                    self._set_video_controls_enabled(False)
+                    self._set_image_actions_enabled(False)
+                    self.add_result_reference_button.setEnabled(False)
+                self._load_node_references(generation_id)
             else:
                 self.current_image_path = None
                 self.current_media_type = str(node.get("media_type", "image"))
-                self._stop_video_player()
                 self._set_video_controls_enabled(False)
                 self.preview_stack.setCurrentIndex(0)
                 if (
@@ -1782,7 +2028,6 @@ class MainWindow(QMainWindow):
                 self._set_image_actions_enabled(False)
                 self.add_result_reference_button.setEnabled(False)
                 self.active_draft_id = generation_id
-                self._clear_reference_list_without_persistence()
                 self._load_draft_fields(node)
                 self._load_draft_references(generation_id)
         except (sqlite3.Error, OSError, ValueError) as exc:
@@ -1797,6 +2042,7 @@ class MainWindow(QMainWindow):
         self.references.clear()
         self.reference_list.clear()
         self._update_reference_count()
+        self.reference_panel.update_empty_state()
 
     def _load_draft_fields(self, node: dict[str, Any]) -> None:
         """Подставить параметры выбранного черновика в форму генерации."""
@@ -1823,6 +2069,10 @@ class MainWindow(QMainWindow):
 
     def _load_draft_references(self, generation_id: int) -> None:
         """Загрузить сохранённые референсы черновика в левую панель."""
+        self._load_node_references(generation_id)
+
+    def _load_node_references(self, generation_id: int) -> None:
+        """Загрузить референсы выбранного узла из локальной истории."""
         if self.history is None:
             return
         self.references.clear()
@@ -1869,6 +2119,7 @@ class MainWindow(QMainWindow):
             item.setData(Qt.ItemDataRole.UserRole, len(self.references) - 1)
             self.reference_list.addItem(item)
         self._update_reference_count()
+        self.reference_panel.update_empty_state()
 
     def _show_history_context_menu(self, position: QPoint) -> None:
         item = self.history_tree.itemAt(position)
@@ -2131,6 +2382,10 @@ class MainWindow(QMainWindow):
         self.video_player.stop()
         self.video_player.setSource(QUrl())
 
+    def _play_result_video(self) -> None:
+        """Запустить воспроизведение выбранного результата."""
+        self.video_player.play()
+
     def _set_video_controls_enabled(self, enabled: bool) -> None:
         for button in (
             self.video_play_button,
@@ -2147,7 +2402,9 @@ class MainWindow(QMainWindow):
             self.preview.clear("Видеофайл")
             self.preview_stack.setCurrentIndex(1)
             self._stop_video_player()
-            self.video_player.setSource(QUrl.fromLocalFile(str(media_path)))
+            self.video_player.setSource(
+                QUrl(self.storage.get_media_url(media_path))
+            )
             self._set_video_controls_enabled(True)
             self.open_button.setEnabled(True)
             self.save_as_button.setEnabled(True)
@@ -2167,7 +2424,9 @@ class MainWindow(QMainWindow):
 
     def _open_current_image(self) -> None:
         if self.current_image_path:
-            QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.current_image_path)))
+            QDesktopServices.openUrl(
+                QUrl(self.storage.get_media_url(self.current_image_path))
+            )
 
     def _save_current_image_as(self) -> None:
         if not self.current_image_path:

@@ -8,7 +8,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from PySide6.QtCore import QCoreApplication
+from PySide6.QtCore import QCoreApplication, QUrl
 import requests
 
 from core.api_client import GenerationConfig, KodikClient, KodikVideoClient
@@ -200,6 +200,17 @@ class ApiRequestLogTests(unittest.TestCase):
                 r"^\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\] "
                 r"Request POST /v1/images/generations",
             )
+
+    def test_storage_returns_local_file_url_for_media_path(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "reference with space.mp4"
+            path.write_bytes(b"video")
+            storage = AppStorage.__new__(AppStorage)
+
+            media_url = QUrl(storage.get_media_url(path))
+
+            self.assertTrue(media_url.isLocalFile())
+            self.assertEqual(Path(media_url.toLocalFile()), path.resolve())
 
 
 class VideoWorkerTests(unittest.TestCase):

@@ -8,7 +8,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Protocol
 
-from PySide6.QtCore import QSettings, QStandardPaths
+from PySide6.QtCore import QSettings, QStandardPaths, QUrl
 from PySide6.QtGui import QImage
 
 
@@ -107,6 +107,10 @@ class AppStorage:
         """Сохранить настройку."""
         self.settings.setValue(key, value)
         self.settings.sync()
+
+    def get_media_url(self, path: Path) -> str:
+        """Преобразовать абсолютный путь к локальному медиа в URL."""
+        return QUrl.fromLocalFile(str(path.resolve())).toString()
 
     def save_api_key(self, api_key: str, remember: bool) -> None:
         """Сохранить ключ с простой обратимой обфускацией либо удалить его."""
