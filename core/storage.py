@@ -3,6 +3,7 @@
 import base64
 import json
 import os
+import threading
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Protocol
@@ -32,10 +33,23 @@ class AppStorage:
         self.history_db_path = self.app_dir / "history.db"
         self.history_path = self.app_dir / "history.json"
         self.catalog_cache_path = self.app_dir / "catalog_cache.json"
+        self.api_log_path = self.app_dir / "api_requests.log"
+        self._api_log_lock = threading.Lock()
         self._history_db_existed = self.history_db_path.exists()
         self.app_dir.mkdir(parents=True, exist_ok=True)
         self.output_dir.mkdir(parents=True, exist_ok=True)
         self.references_dir.mkdir(parents=True, exist_ok=True)
+
+    def append_api_log(self, message: str) -> None:
+        """Потокобезопасно добавить запись журнала запросов к ИИ-сервису."""
+        timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        line = f"[{timestamp}] {message}"
+        with self._api_log_lock:
+            try:
+                with self.api_log_path.open("a", encoding="utf-8") as log_file:
+                    log_file.write(line + "\n")
+            except OSError:
+                pass
 
     def load_catalog_cache(self, ttl_hours: int = 24) -> dict | None:
         """Загрузить свежий кэш каталога моделей с проверкой TTL."""

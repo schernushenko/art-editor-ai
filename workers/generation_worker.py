@@ -262,13 +262,22 @@ class CatalogFetchWorker(QThread):
     log_message = Signal(str)
     finished = Signal()
 
-    def __init__(self, config: GenerationConfig) -> None:
+    def __init__(
+        self,
+        config: GenerationConfig,
+        request_logger: Callable[[str], None] | None = None,
+    ) -> None:
         super().__init__()
         self.config = config
+        self.request_logger = request_logger
 
     def run(self) -> None:
         """Получить каталоги обоих типов медиа и передать сырой формат."""
-        client = KodikCatalogClient(self.config, logger=self.log_message.emit)
+        client = KodikCatalogClient(
+            self.config,
+            logger=self.log_message.emit,
+            request_logger=self.request_logger,
+        )
         images = client.list_models("images")
         videos = client.list_models("videos")
         self.fetched.emit({

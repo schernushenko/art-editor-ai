@@ -558,7 +558,10 @@ class MainWindow(QMainWindow):
             base_url=self.base_url_edit.text().strip() or DEFAULT_BASE_URL,
             api_key=self.api_key_edit.text().strip(),
         )
-        self.catalog_worker = CatalogFetchWorker(config)
+        self.catalog_worker = CatalogFetchWorker(
+            config,
+            request_logger=self.storage.append_api_log,
+        )
         self.catalog_worker.log_message.connect(self._log)
         self.catalog_worker.fetched.connect(self._on_catalog_fetched)
         self.catalog_worker.finished.connect(self._catalog_fetch_finished)
@@ -622,7 +625,10 @@ class MainWindow(QMainWindow):
             api_key=self.api_key_edit.text().strip(),
         )
         self.resume_worker = ResumeVideoJobsWorker(
-            lambda cfg: KodikVideoClient(cfg),
+            lambda cfg: KodikVideoClient(
+                cfg,
+                request_logger=self.storage.append_api_log,
+            ),
             config,
             jobs,
             self.storage.save_video,
@@ -1269,7 +1275,10 @@ class MainWindow(QMainWindow):
         self._video_progress = None
         video_worker: VideoGenerationWorker | None = None
         if media_type == "video":
-            client = KodikVideoClient(GenerationConfig(base_url, api_key))
+            client = KodikVideoClient(
+                GenerationConfig(base_url, api_key),
+                request_logger=self.storage.append_api_log,
+            )
             video_worker = VideoGenerationWorker(
                 client=client,
                 prompt=prompt,
@@ -1286,7 +1295,10 @@ class MainWindow(QMainWindow):
             video_worker.job_created.connect(self._video_job_created)
             video_worker.status_updated.connect(self._video_status_updated)
         else:
-            client = KodikClient(GenerationConfig(base_url, api_key))
+            client = KodikClient(
+                GenerationConfig(base_url, api_key),
+                request_logger=self.storage.append_api_log,
+            )
             self.worker = GenerationWorker(
                 client=client,
                 prompt=prompt,
@@ -1914,7 +1926,10 @@ class MainWindow(QMainWindow):
                     api_key=self.api_key_edit.text().strip(),
                 )
                 self.resume_worker = ResumeVideoJobsWorker(
-                    lambda cfg: KodikVideoClient(cfg),
+                    lambda cfg: KodikVideoClient(
+                        cfg,
+                        request_logger=self.storage.append_api_log,
+                    ),
                     config,
                     [node],
                     self.storage.save_video,

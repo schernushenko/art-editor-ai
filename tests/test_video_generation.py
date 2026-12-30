@@ -3,6 +3,7 @@
 import json
 import sqlite3
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -10,7 +11,7 @@ from unittest.mock import patch
 from PySide6.QtCore import QCoreApplication
 import requests
 
-from core.api_client import GenerationConfig, KodikVideoClient
+from core.api_client import GenerationConfig, KodikClient, KodikVideoClient
 from core.history_repo import HistoryRepository
 from core.models import VideoGenerationRequest, VideoJob
 from core.storage import AppStorage
@@ -28,6 +29,7 @@ class FakeResponse:
         self.body = body
         self.content = content
         self.text = json.dumps(body) if body is not None else ""
+        self.ok = 200 <= status_code < 400
 
     def json(self) -> dict[str, object]:
         if self.body is None:
@@ -49,6 +51,8 @@ def make_storage(root: Path, existing_database: bool = False) -> AppStorage:
     storage.references_dir = root / "references"
     storage.history_db_path = root / "history.db"
     storage.history_path = root / "history.json"
+    storage.api_log_path = root / "api_requests.log"
+    storage._api_log_lock = threading.Lock()
     storage._history_db_existed = existing_database
     storage.output_dir.mkdir(exist_ok=True)
     storage.references_dir.mkdir(exist_ok=True)
@@ -154,6 +158,48 @@ class VideoClientTests(unittest.TestCase):
         )
         with self.assertRaises(ValueError):
             client.poll_status("job-1", "https://other.example/status")
+
+
+class ApiRequestLogTests(unittest.TestCase):
+    def test_image_response_logs_status_and_count_without_base64(self) -> None:
+        logs: list[str] = []
+        file_logs: list[str] = []
+        client = KodikClient(
+            GenerationConfig("https://api.kodikrouter.ru/v1", "test-token"),
+            logger=logs.append,
+            request_logger=file_logs.append,
+        )
+        response = FakeResponse(
+            200,
+            {"data": [{"b64_json": "QUJD"}]},
+        )
+
+        with patch("core.api_client.requests.post", return_value=response):
+            images = client.generate_images(
+                "A test prompt",
+                ["data:image/png;base64,QUJD"],
+                "test-model",
+                "1:1",
+            )
+
+        self.assertEqual(images, [b"ABC"])
+        combined = "\n".join(file_logs)
+        self.assertIn("HTTP status=200", combined)
+        self.assertIn("A test prompt", combined)
+        self.assertIn("количество=1", combined)
+        self.assertNotIn("QUJD", combined)
+
+    def test_storage_appends_timestamped_request_log(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            storage = make_storage(Path(temp))
+            storage.append_api_log("Request POST /v1/images/generations")
+            text = storage.api_log_path.read_text(encoding="utf-8")
+
+            self.assertRegex(
+                text,
+                r"^\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\] "
+                r"Request POST /v1/images/generations",
+            )
 
 
 class VideoWorkerTests(unittest.TestCase):

@@ -1,0 +1,5 @@
+build.ps1
+/build/
+/dist/
+/results/
+/src-files/

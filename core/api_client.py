@@ -2,6 +2,7 @@
 
 import base64
 import binascii
+import json
 import time
 from typing import Callable, NoReturn, Optional
 from urllib.parse import quote, urljoin, urlsplit
@@ -22,6 +23,26 @@ class GenerationTimeoutError(RuntimeError):
     """Истекло локальное время ожидания ответа от API."""
 
 
+def _sanitize_request_payload(value: object) -> object:
+    """Убрать из журнала base64-контент и оставить параметры запроса."""
+    if isinstance(value, dict):
+        sanitized: dict[str, object] = {}
+        for key, item in value.items():
+            if key in {"b64_json", "base64"}:
+                sanitized[key] = "[binary data omitted]"
+            else:
+                sanitized[key] = _sanitize_request_payload(item)
+        return sanitized
+    if isinstance(value, list):
+        return [_sanitize_request_payload(item) for item in value]
+    if isinstance(value, str):
+        if value.startswith("data:") and ";base64," in value:
+            return "[data-URI binary omitted]"
+        if len(value) > 10000:
+            return "[long text omitted]"
+    return value
+
+
 class KodikCatalogClient:
     """Получает актуальный каталог моделей KodikRouter вне GUI-потока."""
 
@@ -30,10 +51,17 @@ class KodikCatalogClient:
         config: GenerationConfig,
         timeout: int = 30,
         logger: Optional[Callable[[str], None]] = None,
+        request_logger: Optional[Callable[[str], None]] = None,
     ) -> None:
         self.config = config
         self.timeout = timeout
         self.logger = logger or (lambda _message: None)
+        self.request_logger = request_logger
+
+    def _log(self, message: str) -> None:
+        self.logger(message)
+        if self.request_logger is not None:
+            self.request_logger(message)
 
     def _safe_error(self, message: str) -> str:
         key = self.config.api_key
@@ -46,6 +74,10 @@ class KodikCatalogClient:
         params: dict[str, object] = {"limit": 200}
         if api_surface:
             params["api_surfaces"] = api_surface
+        started = time.monotonic()
+        self._log(
+            f"Запрос GET {endpoint}; params={json.dumps(params, ensure_ascii=False)}"
+        )
 
         def request(with_auth: bool) -> requests.Response:
             headers = {
@@ -63,33 +95,37 @@ class KodikCatalogClient:
         try:
             response = request(True)
             if response.status_code in {401, 403}:
-                self.logger(
+                self._log(
                     f"Каталог ответил {response.status_code}; повтор без Authorization."
                 )
                 response = request(False)
             response.raise_for_status()
             body = response.json()
         except requests.Timeout as exc:
-            self.logger(f"Таймаут загрузки каталога: {self._safe_error(str(exc))}")
+            self._log(f"Таймаут загрузки каталога: {self._safe_error(str(exc))}")
             return []
         except requests.ConnectionError as exc:
-            self.logger(f"Ошибка сети при загрузке каталога: {self._safe_error(str(exc))}")
+            self._log(f"Ошибка сети при загрузке каталога: {self._safe_error(str(exc))}")
             return []
         except requests.HTTPError as exc:
-            self.logger(f"Ошибка HTTP каталога: {self._safe_error(str(exc))}")
+            self._log(f"Ошибка HTTP каталога: {self._safe_error(str(exc))}")
             return []
         except requests.RequestException as exc:
-            self.logger(f"Сбой запроса каталога: {self._safe_error(str(exc))}")
+            self._log(f"Сбой запроса каталога: {self._safe_error(str(exc))}")
             return []
         except ValueError as exc:
-            self.logger(f"Каталог вернул некорректный JSON: {exc}")
+            self._log(f"Каталог вернул некорректный JSON: {exc}")
             return []
+        self._log(
+            f"Ответ GET {endpoint}; HTTP status={response.status_code}; "
+            f"время={time.monotonic() - started:.1f} сек."
+        )
 
         entries = body.get("items") if isinstance(body, dict) else None
         if entries is None and isinstance(body, dict):
             entries = body.get("data")
         if not isinstance(entries, list):
-            self.logger("Ответ каталога не содержит массив items/data.")
+            self._log("Ответ каталога не содержит массив items/data.")
             return []
 
         models: list[ModelInfo] = []
@@ -98,7 +134,7 @@ class KodikCatalogClient:
                 model = ModelInfo.from_dict(entry)
                 if model.id:
                     models.append(model)
-        self.logger(
+        self._log(
             f"Загружено моделей из каталога: {len(models)}"
             f"{' (' + api_surface + ')' if api_surface else ''}"
         )
@@ -113,10 +149,17 @@ class KodikClient:
         config: GenerationConfig,
         timeout: int = 600,
         logger: Optional[Callable[[str], None]] = None,
+        request_logger: Optional[Callable[[str], None]] = None,
     ) -> None:
         self.config = config
         self.timeout = timeout
         self.logger = logger or (lambda _message: None)
+        self.request_logger = request_logger
+
+    def _log(self, message: str) -> None:
+        self.logger(message)
+        if self.request_logger is not None:
+            self.request_logger(message)
 
     def generate_images(
         self,
@@ -142,7 +185,10 @@ class KodikClient:
         ).to_payload()
 
         started = time.monotonic()
-        self.logger(f"POST {endpoint}")
+        payload_text = json.dumps(
+            _sanitize_request_payload(payload), ensure_ascii=False
+        )
+        self._log(f"Запрос POST {endpoint}; HTTP payload: {payload_text}")
         try:
             response = requests.post(
                 endpoint,
@@ -155,25 +201,25 @@ class KodikClient:
                 timeout=self.timeout,
             )
         except requests.Timeout as exc:
-            self.logger(
+            self._log(
                 f"Таймаут через {time.monotonic() - started:.1f} сек."
             )
             raise GenerationTimeoutError(
                 f"Превышено время ожидания ответа ({self.timeout} сек.)."
             ) from exc
         except requests.ConnectionError as exc:
-            self.logger(
+            self._log(
                 f"Ошибка соединения через {time.monotonic() - started:.1f} сек."
             )
             raise RuntimeError(f"Ошибка соединения: {exc}") from exc
         except requests.RequestException as exc:
-            self.logger(
+            self._log(
                 f"Сбой запроса через {time.monotonic() - started:.1f} сек."
             )
             raise RuntimeError(f"Ошибка HTTP-запроса: {exc}") from exc
 
-        self.logger(
-            f"Статус ответа: {response.status_code}; "
+        self._log(
+            f"Ответ POST {endpoint}; HTTP status={response.status_code}; "
             f"время: {time.monotonic() - started:.1f} сек."
         )
         if not response.ok:
@@ -208,6 +254,10 @@ class KodikClient:
                 raise RuntimeError(
                     f"Изображение №{index} содержит некорректный base64."
                 ) from exc
+        self._log(
+            f"Получен ответ с изображениями: HTTP 200, количество={len(images)} "
+            "(binary image data omitted)."
+        )
         return GenerationResponse(images).images
 
 
@@ -220,11 +270,18 @@ class KodikVideoClient:
         poll_interval: float = 5.0,
         poll_timeout: int = 900,
         logger: Optional[Callable[[str], None]] = None,
+        request_logger: Optional[Callable[[str], None]] = None,
     ) -> None:
         self.config = config
         self.poll_interval = poll_interval
         self.poll_timeout = poll_timeout
         self.logger = logger or (lambda _message: None)
+        self.request_logger = request_logger
+
+    def _log(self, message: str) -> None:
+        self.logger(message)
+        if self.request_logger is not None:
+            self.request_logger(message)
 
     @property
     def _base_url(self) -> str:
@@ -246,21 +303,24 @@ class KodikVideoClient:
         self, operation: str, exc: requests.RequestException
     ) -> NoReturn:
         message = self._safe_error(str(exc))
-        self.logger(f"{operation}: {message}")
         if isinstance(exc, requests.Timeout):
+            self._log(f"{operation}: HTTP status=timeout; {message}")
             raise GenerationTimeoutError(
                 f"Истекло время ожидания при выполнении операции: {operation}."
             ) from exc
         if isinstance(exc, requests.ConnectionError):
+            self._log(f"{operation}: HTTP status=connection-error; {message}")
             raise RuntimeError(f"Ошибка соединения ({operation}): {message}") from exc
         if isinstance(exc, requests.HTTPError):
             response = exc.response
             status = response.status_code if response is not None else "?"
             detail = response.text[:500] if response is not None else message
             detail = self._safe_error(detail)
+            self._log(f"{operation}: HTTP status={status}; {detail or message}")
             raise RuntimeError(
                 f"HTTP {status} ({operation}): {detail or message}"
             ) from exc
+        self._log(f"{operation}: HTTP status=request-error; {message}")
         raise RuntimeError(f"Ошибка HTTP-запроса ({operation}): {message}") from exc
 
     def _resolve_polling_url(self, polling_url: str | None, job_id: str) -> str:
@@ -349,7 +409,11 @@ class KodikVideoClient:
             generate_audio=generate_audio,
             input_references=references,
         )
-        self.logger(f"POST {endpoint}")
+        payload_text = json.dumps(
+            _sanitize_request_payload(request.to_payload()), ensure_ascii=False
+        )
+        started = time.monotonic()
+        self._log(f"Запрос POST {endpoint}; HTTP payload: {payload_text}")
         try:
             response = requests.post(
                 endpoint,
@@ -374,7 +438,11 @@ class KodikVideoClient:
             self._request_error("создание video job", exc)
         except ValueError as exc:
             raise RuntimeError("Сервер вернул некорректный JSON задачи.") from exc
-        self.logger(f"Создана video job {job.id}; статус: {job.status}.")
+        self._log(
+            f"Ответ POST {endpoint}; HTTP status={response.status_code}; "
+            f"время={time.monotonic() - started:.1f} сек.; "
+            f"создана video job {job.id}; статус={job.status}."
+        )
         return job
 
     def poll_status(
@@ -382,7 +450,8 @@ class KodikVideoClient:
     ) -> VideoJob:
         """Получить актуальный статус video job."""
         endpoint = self._resolve_polling_url(polling_url, job_id)
-        self.logger(f"GET статус video job {job_id}")
+        started = time.monotonic()
+        self._log(f"Запрос GET статус video job {job_id}; URL={endpoint}")
         try:
             response = requests.get(endpoint, headers=self._headers(), timeout=30)
             response.raise_for_status()
@@ -391,7 +460,14 @@ class KodikVideoClient:
         except requests.RequestException as exc:
             self._request_error(f"опрос video job {job_id}", exc)
         try:
-            return self._parse_job(response.json(), job_id, endpoint)
+            job = self._parse_job(response.json(), job_id, endpoint)
+            self._log(
+                f"Ответ GET статус video job {job_id}; "
+                f"HTTP status={response.status_code}; "
+                f"время={time.monotonic() - started:.1f} сек.; "
+                f"status={job.status}; progress={job.progress if job.progress is not None else 'unknown'}."
+            )
+            return job
         except requests.exceptions.JSONDecodeError as exc:
             raise RuntimeError("Сервер вернул некорректный JSON статуса видео.") from exc
 
@@ -399,7 +475,8 @@ class KodikVideoClient:
         """Скачать бинарный результат задачи в MP4."""
         safe_job_id = quote(job_id, safe="")
         endpoint = f"{self._base_url}/videos/{safe_job_id}/content"
-        self.logger(f"GET video content для задачи {job_id}")
+        started = time.monotonic()
+        self._log(f"Запрос GET video content для задачи {job_id}; URL={endpoint}")
         headers = {"Authorization": f"Bearer {self.config.api_key}"}
         try:
             response = requests.get(endpoint, headers=headers, timeout=120)
@@ -408,6 +485,12 @@ class KodikVideoClient:
             self._request_error(f"скачивание video job {job_id}", exc)
         if not response.content:
             raise RuntimeError("Сервер вернул пустой файл видео.")
+        self._log(
+            f"Ответ GET video content; HTTP status={response.status_code}; "
+            f"время={time.monotonic() - started:.1f} сек.; "
+            f"получен файл видео: {len(response.content)} байт "
+            "(binary video data omitted)."
+        )
         return response.content
 
     def wait_for_completion(
